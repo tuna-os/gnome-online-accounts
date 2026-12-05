@@ -674,6 +674,36 @@
   </interface>
 
   <!--
+      org.gnome.OnlineAccounts.Matrix:
+      @since: 3.58.1-tuna
+
+      Implemented by accounts of the Matrix provider, which signs in through
+      the Matrix OAuth 2.0 API (spec v1.15 and later). The account holds one
+      Matrix device of its own; its token, from
+      #org.gnome.OnlineAccounts.OAuth2Based.GetAccessToken, is that device's
+      and must not be used as a chat client's device.
+
+      This interface is a TunaOS addition and is not in upstream GNOME
+      Online Accounts.
+  -->
+  <interface name="org.gnome.OnlineAccounts.Matrix">
+    <!-- UserId: The fully qualified Matrix user ID, e.g. @alice:example.org. -->
+    <property name="UserId" type="s" access="read"/>
+
+    <!-- HomeserverUrl: The base URL of the client-server API. -->
+    <property name="HomeserverUrl" type="s" access="read"/>
+
+    <!-- DeviceId: The Matrix device this account signed in as. -->
+    <property name="DeviceId" type="s" access="read"/>
+
+    <!-- AccountManagementUrl:
+         The homeserver's account management page (MSC4191), or an empty
+         string when it has none.
+      -->
+    <property name="AccountManagementUrl" type="s" access="read"/>
+  </interface>
+
+  <!--
       org.gnome.OnlineAccounts.Documents:
 
       An account object implements this interface if it provides

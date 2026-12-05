@@ -208,6 +208,11 @@ config_h.set_quoted('GOA_WEBDAV_NAME', 'webdav')
 enable_webdav = get_option('webdav')
 config_h.set('GOA_WEBDAV_ENABLED', enable_webdav)
 
+# Matrix (TunaOS addition)
+config_h.set_quoted('GOA_MATRIX_NAME', 'matrix')
+enable_matrix = get_option('matrix')
+config_h.set('GOA_MATRIX_ENABLED', enable_matrix)
+
 # Microsoft Graph API account
 config_h.set_quoted('GOA_MS_GRAPH_NAME', 'ms_graph')
 
@@ -284,6 +289,7 @@ summary({
     'ownCloud': enable_owncloud,
     'WebDAV': enable_webdav,
     'Microsoft 365': enable_ms_graph,
+    'Matrix': enable_matrix,
   },
   bool_yn: true,
   section: 'Providers',

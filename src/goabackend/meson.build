@@ -11,6 +11,8 @@ libgoa_backend_sources = files(
   'goagoogleprovider.c',
   'goaimapauthlogin.c',
   'goaimapsmtpprovider.c',
+  'goamatrixauth.c',
+  'goamatrixprovider.c',
   'goamailauth.c',
   'goamailclient.c',
   'goamailconfig.c',
@@ -115,6 +117,18 @@ libgoa_backend_dep = declare_dependency(
 )
 
 meson.override_dependency(goa_backend_api_name, libgoa_backend_dep)
+
+# The Matrix provider's protocol half, tested on its own: offline cases
+# always, and a live homeserver when GOA_MATRIX_TEST_SERVER is set.
+test_matrix_auth = executable(
+  'test-matrix-auth',
+  files('test-matrix-auth.c', 'goamatrixauth.c'),
+  include_directories: incs,
+  dependencies: [gio_dep, json_glib_dep, libsoup_dep],
+  c_args: cflags,
+  install: false,
+)
+test('matrix-auth', test_matrix_auth, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
 pkg.generate(
   libraries: libgoa_backend,

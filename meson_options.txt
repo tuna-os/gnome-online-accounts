@@ -17,6 +17,8 @@ option('owncloud', type: 'boolean', value: true, description: 'Enable ownCloud p
 
 option('webdav', type: 'boolean', value: true, description: 'Enable WebDAV provider')
 
+option('matrix', type: 'boolean', value: true, description: 'Enable Matrix provider (TunaOS)')
+
 option('ms_graph', type: 'boolean', value: true, description: 'Enable Microsoft 365 provider')
 option('ms_graph_client_id', type: 'string', value: 'b155a604-3c31-4079-93b0-6bb6aa9d5464', description: 'Microsoft 365 client id')
 
