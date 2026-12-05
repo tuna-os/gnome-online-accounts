@@ -18,6 +18,9 @@
 
 #include "config.h"
 
+#include <errno.h>
+#include <sys/random.h>
+
 #include <glib/gi18n-lib.h>
 #include <libsecret/secret.h>
 
@@ -954,19 +957,29 @@ goa_utils_base64_url_encode (const guchar *data, gsize len)
 gchar *
 goa_utils_generate_code_verifier (void)
 {
-  g_autoptr(GRand) rand = NULL;
-  guint32 ints[8];
-  gchar *ret = NULL;
+  guchar bytes[32];
+  gsize filled = 0;
 
-  /* Generates a 'code_verifier' as described in section 4.1 of RFC 7636. */
-  rand = g_rand_new_with_seed (time (NULL));
-  for (int i = 0; i < 8; ++i)
-    ints[i] = g_rand_int (rand);
+  /* Generates a 'code_verifier' as described in section 4.1 of RFC 7636:
+   * 32 octets from a cryptographically secure source, base64url-encoded to
+   * 43 characters. The PKCE guarantee rests on the verifier being
+   * unguessable, so it comes from the kernel CSPRNG (getrandom(2)), never
+   * from a PRNG seeded with the time (#468).
+   */
+  while (filled < sizeof bytes)
+    {
+      ssize_t n = getrandom (bytes + filled, sizeof bytes - filled, 0);
 
-  ret = goa_utils_base64_url_encode ((const guchar *) ints,
-                                     sizeof(guint32) * 8);
+      if (n < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          g_error ("getrandom() failed: %s", g_strerror (errno));
+        }
+      filled += (gsize) n;
+    }
 
-  return ret;
+  return goa_utils_base64_url_encode (bytes, sizeof bytes);
 }
 
 gchar *
