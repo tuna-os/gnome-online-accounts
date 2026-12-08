@@ -718,6 +718,7 @@ goa_matrix_whoami (SoupSession   *session,
   g_autofree char *authorization = g_strconcat ("Bearer ", access_token, NULL);
   g_autoptr(SoupMessage) msg = soup_message_new (SOUP_METHOD_GET, uri);
   g_autoptr(JsonObject) response = NULL;
+  g_autofree char *user_id = NULL;
   guint status = 0;
 
   if (msg == NULL)
@@ -742,8 +743,17 @@ goa_matrix_whoami (SoupSession   *session,
       return FALSE;
     }
 
+  /* The user id is the account's identity: a reply without one is unusable. */
+  user_id = dup_string_member (response, "user_id");
+  if (user_id == NULL || *user_id == '\0')
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                           _("The homeserver did not say who this token belongs to"));
+      return FALSE;
+    }
+
   if (out_user_id != NULL)
-    *out_user_id = dup_string_member (response, "user_id");
+    *out_user_id = g_steal_pointer (&user_id);
   if (out_device_id != NULL)
     *out_device_id = dup_string_member (response, "device_id");
 

@@ -176,6 +176,46 @@ test_loopback_refuses_a_foreign_state (void)
 }
 
 static void
+whoami_without_user_id_handler (SoupServer        *server,
+                                SoupServerMessage *msg,
+                                const char        *path,
+                                GHashTable        *query,
+                                gpointer           user_data)
+{
+  static const char body[] = "{\"device_id\":\"DEVICE\"}";
+
+  soup_server_message_set_status (msg, SOUP_STATUS_OK, NULL);
+  soup_server_message_set_response (msg, "application/json", SOUP_MEMORY_STATIC,
+                                    body, strlen (body));
+}
+
+static void
+test_whoami_requires_user_id (void)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(SoupServer) server = soup_server_new (NULL, NULL);
+  g_autoptr(SoupSession) session = goa_matrix_session_new ();
+  g_autoptr(GInetAddress) loopback = g_inet_address_new_loopback (G_SOCKET_FAMILY_IPV4);
+  g_autoptr(GSocketAddress) address = g_inet_socket_address_new (loopback, 0);
+  g_autofree char *url = NULL;
+  g_autofree char *user_id = NULL;
+  GSList *uris;
+
+  soup_server_add_handler (server, "/_matrix/client/v3/account/whoami",
+                           whoami_without_user_id_handler, NULL, NULL);
+  g_assert_true (soup_server_listen (server, address, 0, &error));
+  g_assert_no_error (error);
+  uris = soup_server_get_uris (server);
+  url = g_strdup_printf ("http://127.0.0.1:%u", g_uri_get_port (uris->data));
+  g_slist_free_full (uris, (GDestroyNotify) g_uri_unref);
+
+  g_assert_false (goa_matrix_whoami (session, url, "token", &user_id, NULL, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+  g_assert_null (user_id);
+  soup_server_disconnect (server);
+}
+
+static void
 test_loopback_times_out_and_cancels (void)
 {
   g_autoptr(GError) error = NULL;
@@ -427,6 +467,7 @@ main (int    argc,
   g_test_add_func ("/matrix/endpoint-is-safe", test_endpoint_is_safe);
   g_test_add_func ("/matrix/randomness", test_randomness);
   g_test_add_func ("/matrix/rfc7636-appendix-b", test_rfc7636_appendix_b);
+  g_test_add_func ("/matrix/whoami/requires-user-id", test_whoami_requires_user_id);
   g_test_add_func ("/matrix/loopback/foreign-state", test_loopback_refuses_a_foreign_state);
   g_test_add_func ("/matrix/loopback/timeout-and-cancel", test_loopback_times_out_and_cancels);
   g_test_add_func ("/matrix/live/sign-in-refresh-revoke", test_live_sign_in_refresh_revoke);
