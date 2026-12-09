@@ -69,6 +69,19 @@ test_input_parsing (void)
 }
 
 static void
+test_refresh_margin (void)
+{
+  /* MAS: five-minute tokens are refreshed in their last minute, not on every call */
+  g_assert_cmpint (goa_matrix_refresh_margin (300), ==, 60);
+  g_assert_cmpint (goa_matrix_refresh_margin (300), <, 300);
+  /* Spindle: an hour */
+  g_assert_cmpint (goa_matrix_refresh_margin (3600), ==, 300);
+  /* lifetime not recorded */
+  g_assert_cmpint (goa_matrix_refresh_margin (0), ==, 300);
+  g_assert_cmpint (goa_matrix_refresh_margin (-1), ==, 300);
+}
+
+static void
 test_endpoint_is_safe (void)
 {
   const char *safe[] = { "https://auth.example.org/authorize", "https://example.org:8448/token" };
@@ -523,6 +536,7 @@ main (int    argc,
 
   g_test_add_func ("/matrix/input-parsing", test_input_parsing);
   g_test_add_func ("/matrix/endpoint-is-safe", test_endpoint_is_safe);
+  g_test_add_func ("/matrix/refresh-margin", test_refresh_margin);
   g_test_add_func ("/matrix/randomness", test_randomness);
   g_test_add_func ("/matrix/rfc7636-appendix-b", test_rfc7636_appendix_b);
   g_test_add_func ("/matrix/whoami/requires-user-id", test_whoami_requires_user_id);

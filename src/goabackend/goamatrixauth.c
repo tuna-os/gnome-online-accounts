@@ -245,6 +245,26 @@ new_form_post (const char *uri,
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
+/* Refresh */
+
+/* How long before an access token expires to refresh it. Five minutes, but
+ * never more than a fifth of the token's lifetime: MAS issues tokens for
+ * five minutes, and a five-minute margin refreshed them on every
+ * GetAccessToken, rotating the refresh token each time. A lifetime of 0
+ * (not known: credentials stored before it was recorded) keeps the five
+ * minutes.
+ */
+gint64
+goa_matrix_refresh_margin (gint64 lifetime)
+{
+  const gint64 margin = 5 * 60;
+
+  if (lifetime <= 0)
+    return margin;
+  return MIN (margin, lifetime / 5);
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
 /* Discovery */
 
 /* An endpoint taken from a server's answer, or typed by the person, must be
