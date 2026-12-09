@@ -85,7 +85,11 @@ static GIcon *
 get_provider_icon (GoaProvider *provider,
                    GoaObject   *object)
 {
-  const char *names[] = { "goa-account-matrix", "goa-account", NULL };
+  /* No icon theme has goa-account-matrix or goa-account: without a name
+   * that exists, Settings shows an empty space for the provider and the
+   * account. Fall back to a chat glyph Adwaita has.
+   */
+  const char *names[] = { "goa-account-matrix", "chat-message-new-symbolic", NULL };
 
   return g_themed_icon_new_from_names ((char **) names, -1);
 }
