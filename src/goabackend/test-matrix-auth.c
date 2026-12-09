@@ -46,7 +46,8 @@ test_input_parsing (void)
     { "https://matrix.example.org/", "https://matrix.example.org" },
     { "http://127.0.0.1:8008", "http://127.0.0.1:8008" },
   };
-  const char *invalid[] = { "", "@alice", "@:example.org", "alice@example.org", "example.org/path" };
+  const char *invalid[] = { "", "@alice", "@:example.org", "alice@example.org", "example.org/path",
+                           "https://", "http://example.org", "http://localhost.evil.org" };
 
   for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
     {
@@ -65,6 +66,32 @@ test_input_parsing (void)
       g_assert_null (name);
       g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     }
+}
+
+static void
+test_endpoint_is_safe (void)
+{
+  const char *safe[] = { "https://auth.example.org/authorize", "https://example.org:8448/token" };
+  const char *unsafe[] = {
+    "file:///etc/passwd", "smb://host/share", "sftp://host/path", "javascript:alert(1)",
+    "appstream://org.example.App", "http://auth.example.org/token", "http://127.0.0.1:8008/token",
+    "https://", "https:///path", "not a uri", ""
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (safe); i++)
+    g_assert_true (goa_matrix_endpoint_is_safe (safe[i], FALSE));
+
+  for (gsize i = 0; i < G_N_ELEMENTS (unsafe); i++)
+    g_assert_false (goa_matrix_endpoint_is_safe (unsafe[i], FALSE));
+
+  g_assert_false (goa_matrix_endpoint_is_safe (NULL, FALSE));
+
+  /* Plain http is for a loopback host the person typed, nothing else. */
+  g_assert_true (goa_matrix_endpoint_is_safe ("http://127.0.0.1:18008/token", TRUE));
+  g_assert_true (goa_matrix_endpoint_is_safe ("http://localhost:18008/token", TRUE));
+  g_assert_true (goa_matrix_endpoint_is_safe ("http://[::1]:18008/token", TRUE));
+  g_assert_false (goa_matrix_endpoint_is_safe ("http://auth.example.org/token", TRUE));
+  g_assert_false (goa_matrix_endpoint_is_safe ("file:///etc/passwd", TRUE));
 }
 
 static void
@@ -397,6 +424,7 @@ main (int    argc,
     g_error ("GOA_MATRIX_TEST_SERVER needs GOA_MATRIX_TEST_USER and GOA_MATRIX_TEST_PASSWORD");
 
   g_test_add_func ("/matrix/input-parsing", test_input_parsing);
+  g_test_add_func ("/matrix/endpoint-is-safe", test_endpoint_is_safe);
   g_test_add_func ("/matrix/randomness", test_randomness);
   g_test_add_func ("/matrix/rfc7636-appendix-b", test_rfc7636_appendix_b);
   g_test_add_func ("/matrix/loopback/foreign-state", test_loopback_refuses_a_foreign_state);

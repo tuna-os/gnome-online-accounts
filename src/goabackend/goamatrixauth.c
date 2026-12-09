@@ -247,6 +247,48 @@ new_form_post (const char *uri,
 /* ---------------------------------------------------------------------------------------------------- */
 /* Discovery */
 
+/* An endpoint taken from a server's answer, or typed by the person, must be
+ * an https URL with a host. Plain http is only for a loopback host the
+ * person typed themselves (a local test server).
+ */
+gboolean
+goa_matrix_endpoint_is_safe (const char *uri,
+                             gboolean    allow_loopback_http)
+{
+  g_autoptr(GUri) parsed = NULL;
+  const char *scheme;
+  const char *host;
+
+  if (uri == NULL)
+    return FALSE;
+
+  parsed = g_uri_parse (uri, G_URI_FLAGS_NONE, NULL);
+  if (parsed == NULL)
+    return FALSE;
+
+  scheme = g_uri_get_scheme (parsed);
+  host = g_uri_get_host (parsed);
+  if (host == NULL || host[0] == '\0')
+    return FALSE;
+
+  if (g_strcmp0 (scheme, "https") == 0)
+    return TRUE;
+
+  return allow_loopback_http
+         && g_strcmp0 (scheme, "http") == 0
+         && (g_strcmp0 (host, "localhost") == 0
+             || g_strcmp0 (host, "127.0.0.1") == 0
+             || g_strcmp0 (host, "::1") == 0);
+}
+
+static void
+clear_unless_safe (char     **uri,
+                   gboolean   allow_loopback_http)
+{
+  if (!goa_matrix_endpoint_is_safe (*uri, allow_loopback_http))
+    g_clear_pointer (uri, g_free);
+}
+
 /* "@alice:example.org", "example.org", "example.org:8448" and URLs with a
  * scheme are accepted. Returns the part discovery starts from: a server
  * name, or the URL itself when one was given.
@@ -261,6 +303,9 @@ goa_matrix_server_name_from_input (const char  *input,
   if (g_str_has_prefix (trimmed, "https://") || g_str_has_prefix (trimmed, "http://"))
     {
       gsize len = strlen (trimmed);
+
+      if (!goa_matrix_endpoint_is_safe (trimmed, TRUE))
+        goto invalid;
 
       while (len > 0 && trimmed[len - 1] == '/')
         trimmed[--len] = '\0';
@@ -392,10 +437,13 @@ goa_matrix_discover (SoupSession   *session,
   g_autoptr(GoaMatrixServer) server = g_new0 (GoaMatrixServer, 1);
   g_autoptr(JsonObject) metadata = NULL;
   g_autofree char *start = NULL;
+  gboolean allow_loopback_http;
 
   start = goa_matrix_server_name_from_input (input, error);
   if (start == NULL)
     return NULL;
+
+  allow_loopback_http = g_str_has_prefix (start, "http://");
 
   if (g_str_has_prefix (start, "https://") || g_str_has_prefix (start, "http://"))
     server->homeserver_url = g_steal_pointer (&start);
@@ -404,6 +452,14 @@ goa_matrix_discover (SoupSession   *session,
 
   if (server->homeserver_url == NULL)
     return NULL;
+
+  if (!goa_matrix_endpoint_is_safe (server->homeserver_url, allow_loopback_http))
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                   _("%s is not a secure (https) address"),
+                   server->homeserver_url);
+      return NULL;
+    }
 
   metadata = fetch_auth_metadata (session, server->homeserver_url, cancellable, error);
   if (metadata == NULL)
@@ -415,6 +471,15 @@ goa_matrix_discover (SoupSession   *session,
   server->registration_endpoint = dup_string_member (metadata, "registration_endpoint");
   server->revocation_endpoint = dup_string_member (metadata, "revocation_endpoint");
   server->account_management_uri = dup_string_member (metadata, "account_management_uri");
+
+  /* The server picks these; none may be anything but https. A bad optional
+   * one is dropped, a bad required one fails the check below.
+   */
+  clear_unless_safe (&server->authorization_endpoint, allow_loopback_http);
+  clear_unless_safe (&server->token_endpoint, allow_loopback_http);
+  clear_unless_safe (&server->registration_endpoint, allow_loopback_http);
+  clear_unless_safe (&server->revocation_endpoint, allow_loopback_http);
+  clear_unless_safe (&server->account_management_uri, allow_loopback_http);
 
   if (server->authorization_endpoint == NULL || server->token_endpoint == NULL
       || server->registration_endpoint == NULL)
