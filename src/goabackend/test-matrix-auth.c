@@ -46,7 +46,8 @@ test_input_parsing (void)
     { "https://matrix.example.org/", "https://matrix.example.org" },
     { "http://127.0.0.1:8008", "http://127.0.0.1:8008" },
   };
-  const char *invalid[] = { "", "@alice", "@:example.org", "alice@example.org", "example.org/path" };
+  const char *invalid[] = { "", "@alice", "@:example.org", "alice@example.org", "example.org/path",
+                           "https://", "http://example.org", "http://localhost.evil.org" };
 
   for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
     {
@@ -65,6 +66,45 @@ test_input_parsing (void)
       g_assert_null (name);
       g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
     }
+}
+
+static void
+test_refresh_margin (void)
+{
+  /* MAS: five-minute tokens are refreshed in their last minute, not on every call */
+  g_assert_cmpint (goa_matrix_refresh_margin (300), ==, 60);
+  g_assert_cmpint (goa_matrix_refresh_margin (300), <, 300);
+  /* Spindle: an hour */
+  g_assert_cmpint (goa_matrix_refresh_margin (3600), ==, 300);
+  /* lifetime not recorded */
+  g_assert_cmpint (goa_matrix_refresh_margin (0), ==, 300);
+  g_assert_cmpint (goa_matrix_refresh_margin (-1), ==, 300);
+}
+
+static void
+test_endpoint_is_safe (void)
+{
+  const char *safe[] = { "https://auth.example.org/authorize", "https://example.org:8448/token" };
+  const char *unsafe[] = {
+    "file:///etc/passwd", "smb://host/share", "sftp://host/path", "javascript:alert(1)",
+    "appstream://org.example.App", "http://auth.example.org/token", "http://127.0.0.1:8008/token",
+    "https://", "https:///path", "not a uri", ""
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (safe); i++)
+    g_assert_true (goa_matrix_endpoint_is_safe (safe[i], FALSE));
+
+  for (gsize i = 0; i < G_N_ELEMENTS (unsafe); i++)
+    g_assert_false (goa_matrix_endpoint_is_safe (unsafe[i], FALSE));
+
+  g_assert_false (goa_matrix_endpoint_is_safe (NULL, FALSE));
+
+  /* Plain http is for a loopback host the person typed, nothing else. */
+  g_assert_true (goa_matrix_endpoint_is_safe ("http://127.0.0.1:18008/token", TRUE));
+  g_assert_true (goa_matrix_endpoint_is_safe ("http://localhost:18008/token", TRUE));
+  g_assert_true (goa_matrix_endpoint_is_safe ("http://[::1]:18008/token", TRUE));
+  g_assert_false (goa_matrix_endpoint_is_safe ("http://auth.example.org/token", TRUE));
+  g_assert_false (goa_matrix_endpoint_is_safe ("file:///etc/passwd", TRUE));
 }
 
 static void
@@ -146,6 +186,104 @@ test_loopback_refuses_a_foreign_state (void)
   code = goa_matrix_loopback_wait (loopback, "expected", 5, NULL, &error);
   g_assert_null (code);
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+}
+
+static void
+whoami_without_user_id_handler (SoupServer        *server,
+                                SoupServerMessage *msg,
+                                const char        *path,
+                                GHashTable        *query,
+                                gpointer           user_data)
+{
+  static const char body[] = "{\"device_id\":\"DEVICE\"}";
+
+  soup_server_message_set_status (msg, SOUP_STATUS_OK, NULL);
+  soup_server_message_set_response (msg, "application/json", SOUP_MEMORY_STATIC,
+                                    body, strlen (body));
+}
+
+/* The fake homeserver runs in a thread of its own: goa_matrix_whoami() is
+ * synchronous and would otherwise wait on a server whose main context
+ * nobody iterates.
+ */
+typedef struct
+{
+  GMutex lock;
+  GCond ready;
+  guint port;
+  GMainContext *context;
+  GMainLoop *loop;
+} FakeServer;
+
+static gpointer
+fake_server_thread (gpointer user_data)
+{
+  FakeServer *fake = user_data;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(SoupServer) server = NULL;
+  g_autoptr(GInetAddress) loopback = g_inet_address_new_loopback (G_SOCKET_FAMILY_IPV4);
+  g_autoptr(GSocketAddress) address = g_inet_socket_address_new (loopback, 0);
+  GSList *uris;
+
+  g_main_context_push_thread_default (fake->context);
+  server = soup_server_new (NULL, NULL);
+  soup_server_add_handler (server, "/_matrix/client/v3/account/whoami",
+                           whoami_without_user_id_handler, NULL, NULL);
+  g_assert_true (soup_server_listen (server, address, 0, &error));
+  g_assert_no_error (error);
+  uris = soup_server_get_uris (server);
+
+  g_mutex_lock (&fake->lock);
+  fake->port = g_uri_get_port (uris->data);
+  g_cond_signal (&fake->ready);
+  g_mutex_unlock (&fake->lock);
+  g_slist_free_full (uris, (GDestroyNotify) g_uri_unref);
+
+  g_main_loop_run (fake->loop);
+  soup_server_disconnect (server);
+  g_main_context_pop_thread_default (fake->context);
+  return NULL;
+}
+
+static gboolean
+quit_loop (gpointer user_data)
+{
+  g_main_loop_quit (user_data);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+test_whoami_requires_user_id (void)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(SoupSession) session = goa_matrix_session_new ();
+  g_autofree char *url = NULL;
+  g_autofree char *user_id = NULL;
+  FakeServer fake = { 0 };
+  GThread *thread;
+
+  g_mutex_init (&fake.lock);
+  g_cond_init (&fake.ready);
+  fake.context = g_main_context_new ();
+  fake.loop = g_main_loop_new (fake.context, FALSE);
+  thread = g_thread_new ("fake-homeserver", fake_server_thread, &fake);
+
+  g_mutex_lock (&fake.lock);
+  while (fake.port == 0)
+    g_cond_wait (&fake.ready, &fake.lock);
+  g_mutex_unlock (&fake.lock);
+  url = g_strdup_printf ("http://127.0.0.1:%u", fake.port);
+
+  g_assert_false (goa_matrix_whoami (session, url, "token", &user_id, NULL, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+  g_assert_null (user_id);
+
+  g_main_context_invoke (fake.context, quit_loop, fake.loop);
+  g_thread_join (thread);
+  g_main_loop_unref (fake.loop);
+  g_main_context_unref (fake.context);
+  g_cond_clear (&fake.ready);
+  g_mutex_clear (&fake.lock);
 }
 
 static void
@@ -397,8 +535,11 @@ main (int    argc,
     g_error ("GOA_MATRIX_TEST_SERVER needs GOA_MATRIX_TEST_USER and GOA_MATRIX_TEST_PASSWORD");
 
   g_test_add_func ("/matrix/input-parsing", test_input_parsing);
+  g_test_add_func ("/matrix/endpoint-is-safe", test_endpoint_is_safe);
+  g_test_add_func ("/matrix/refresh-margin", test_refresh_margin);
   g_test_add_func ("/matrix/randomness", test_randomness);
   g_test_add_func ("/matrix/rfc7636-appendix-b", test_rfc7636_appendix_b);
+  g_test_add_func ("/matrix/whoami/requires-user-id", test_whoami_requires_user_id);
   g_test_add_func ("/matrix/loopback/foreign-state", test_loopback_refuses_a_foreign_state);
   g_test_add_func ("/matrix/loopback/timeout-and-cancel", test_loopback_times_out_and_cancels);
   g_test_add_func ("/matrix/live/sign-in-refresh-revoke", test_live_sign_in_refresh_revoke);

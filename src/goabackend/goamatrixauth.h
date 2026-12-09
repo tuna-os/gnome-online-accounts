@@ -51,6 +51,9 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (GoaMatrixTokens, goa_matrix_tokens_free)
 
 SoupSession     *goa_matrix_session_new         (void);
 
+gint64           goa_matrix_refresh_margin          (gint64       lifetime);
+gboolean         goa_matrix_endpoint_is_safe        (const char  *uri,
+                                                     gboolean     allow_loopback_http);
 char            *goa_matrix_server_name_from_input (const char  *input,
                                                     GError     **error);
 

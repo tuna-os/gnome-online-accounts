@@ -38,7 +38,6 @@
 /* Sign-in waits this long for the browser to come back. */
 #define SIGN_IN_TIMEOUT_SECONDS (10 * 60)
 /* Refresh when the token has less than this left. */
-#define REFRESH_MARGIN_SECONDS  (5 * 60)
 
 struct _GoaMatrixProvider
 {
@@ -85,7 +84,11 @@ static GIcon *
 get_provider_icon (GoaProvider *provider,
                    GoaObject   *object)
 {
-  const char *names[] = { "goa-account-matrix", "goa-account", NULL };
+  /* No icon theme has goa-account-matrix or goa-account: without a name
+   * that exists, Settings shows an empty space for the provider and the
+   * account. Fall back to a chat glyph Adwaita has.
+   */
+  const char *names[] = { "goa-account-matrix", "chat-message-new-symbolic", NULL };
 
   return g_themed_icon_new_from_names ((char **) names, -1);
 }
@@ -101,8 +104,11 @@ build_credentials (const GoaMatrixTokens *tokens)
   g_variant_builder_init (&builder, G_VARIANT_TYPE_VARDICT);
   g_variant_builder_add (&builder, "{sv}", "access_token", g_variant_new_string (tokens->access_token));
   if (tokens->expires_in > 0)
-    g_variant_builder_add (&builder, "{sv}", "access_token_expires_at",
-                           g_variant_new_int64 (goa_utils_convert_duration_sec_to_abs_usec (tokens->expires_in)));
+    {
+      g_variant_builder_add (&builder, "{sv}", "access_token_expires_at",
+                             g_variant_new_int64 (goa_utils_convert_duration_sec_to_abs_usec (tokens->expires_in)));
+      g_variant_builder_add (&builder, "{sv}", "access_token_lifetime", g_variant_new_int64 (tokens->expires_in));
+    }
   if (tokens->refresh_token != NULL)
     g_variant_builder_add (&builder, "{sv}", "refresh_token", g_variant_new_string (tokens->refresh_token));
 
@@ -154,6 +160,7 @@ get_access_token_sync (GoaProvider   *provider,
   g_autofree char *token_endpoint = NULL;
   g_autofree char *client_id = NULL;
   gint64 expires_at = 0;
+  gint64 lifetime = 0;
   gint expires_in = 0;
   char *ret = NULL;
 
@@ -170,6 +177,7 @@ get_access_token_sync (GoaProvider   *provider,
   g_variant_lookup (credentials, "refresh_token", "s", &refresh_token);
   if (g_variant_lookup (credentials, "access_token_expires_at", "x", &expires_at))
     expires_in = goa_utils_convert_abs_usec_to_duration_sec (expires_at);
+  g_variant_lookup (credentials, "access_token_lifetime", "x", &lifetime);
 
   if (access_token == NULL)
     {
@@ -179,7 +187,7 @@ get_access_token_sync (GoaProvider   *provider,
     }
 
   /* A token with no expiry, or with time left, is used as it is. */
-  if (!force_refresh && (expires_at == 0 || expires_in > REFRESH_MARGIN_SECONDS))
+  if (!force_refresh && (expires_at == 0 || expires_in > goa_matrix_refresh_margin (lifetime)))
     {
       ret = g_steal_pointer (&access_token);
       goto out;
