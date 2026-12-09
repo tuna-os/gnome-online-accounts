@@ -189,30 +189,88 @@ whoami_without_user_id_handler (SoupServer        *server,
                                     body, strlen (body));
 }
 
-static void
-test_whoami_requires_user_id (void)
+/* The fake homeserver runs in a thread of its own: goa_matrix_whoami() is
+ * synchronous and would otherwise wait on a server whose main context
+ * nobody iterates.
+ */
+typedef struct
 {
+  GMutex lock;
+  GCond ready;
+  guint port;
+  GMainContext *context;
+  GMainLoop *loop;
+} FakeServer;
+
+static gpointer
+fake_server_thread (gpointer user_data)
+{
+  FakeServer *fake = user_data;
   g_autoptr(GError) error = NULL;
-  g_autoptr(SoupServer) server = soup_server_new (NULL, NULL);
-  g_autoptr(SoupSession) session = goa_matrix_session_new ();
+  g_autoptr(SoupServer) server = NULL;
   g_autoptr(GInetAddress) loopback = g_inet_address_new_loopback (G_SOCKET_FAMILY_IPV4);
   g_autoptr(GSocketAddress) address = g_inet_socket_address_new (loopback, 0);
-  g_autofree char *url = NULL;
-  g_autofree char *user_id = NULL;
   GSList *uris;
 
+  g_main_context_push_thread_default (fake->context);
+  server = soup_server_new (NULL, NULL);
   soup_server_add_handler (server, "/_matrix/client/v3/account/whoami",
                            whoami_without_user_id_handler, NULL, NULL);
   g_assert_true (soup_server_listen (server, address, 0, &error));
   g_assert_no_error (error);
   uris = soup_server_get_uris (server);
-  url = g_strdup_printf ("http://127.0.0.1:%u", g_uri_get_port (uris->data));
+
+  g_mutex_lock (&fake->lock);
+  fake->port = g_uri_get_port (uris->data);
+  g_cond_signal (&fake->ready);
+  g_mutex_unlock (&fake->lock);
   g_slist_free_full (uris, (GDestroyNotify) g_uri_unref);
+
+  g_main_loop_run (fake->loop);
+  soup_server_disconnect (server);
+  g_main_context_pop_thread_default (fake->context);
+  return NULL;
+}
+
+static gboolean
+quit_loop (gpointer user_data)
+{
+  g_main_loop_quit (user_data);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+test_whoami_requires_user_id (void)
+{
+  g_autoptr(GError) error = NULL;
+  g_autoptr(SoupSession) session = goa_matrix_session_new ();
+  g_autofree char *url = NULL;
+  g_autofree char *user_id = NULL;
+  FakeServer fake = { 0 };
+  GThread *thread;
+
+  g_mutex_init (&fake.lock);
+  g_cond_init (&fake.ready);
+  fake.context = g_main_context_new ();
+  fake.loop = g_main_loop_new (fake.context, FALSE);
+  thread = g_thread_new ("fake-homeserver", fake_server_thread, &fake);
+
+  g_mutex_lock (&fake.lock);
+  while (fake.port == 0)
+    g_cond_wait (&fake.ready, &fake.lock);
+  g_mutex_unlock (&fake.lock);
+  url = g_strdup_printf ("http://127.0.0.1:%u", fake.port);
 
   g_assert_false (goa_matrix_whoami (session, url, "token", &user_id, NULL, NULL, &error));
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
   g_assert_null (user_id);
-  soup_server_disconnect (server);
+
+  g_main_context_invoke (fake.context, quit_loop, fake.loop);
+  g_thread_join (thread);
+  g_main_loop_unref (fake.loop);
+  g_main_context_unref (fake.context);
+  g_cond_clear (&fake.ready);
+  g_mutex_clear (&fake.lock);
 }
 
 static void
