@@ -1371,6 +1371,12 @@ object_invocation_data_unref (ObjectInvocationData *data)
 
 /* ---------------------------------------------------------------------------------------------------- */
 
+/* The provider's remove_account() runs first, while the account's
+ * configuration and credentials still exist, so a provider can end the
+ * session on the server (e.g. revoke its OAuth tokens). Its failure is
+ * logged and never keeps the account; then the key-file group and the
+ * credentials are deleted as before.
+ */
 static void
 remove_account_cb (GObject *source_object, GAsyncResult *res, gpointer user_data)
 {
@@ -1381,9 +1387,13 @@ remove_account_cb (GObject *source_object, GAsyncResult *res, gpointer user_data
   GoaAccount *account;
   GoaProvider *provider = GOA_PROVIDER (source_object);
   ObjectInvocationData *data;
+  GKeyFile *key_file = NULL;
+  gchar *group = NULL;
 
   self = GOA_DAEMON (g_task_get_source_object (task));
   data = g_task_get_task_data (task);
+  account = goa_object_peek_account (data->object);
+  invocation = G_DBUS_METHOD_INVOCATION (data->invocations->data);
 
   error= NULL;
   if (!goa_provider_remove_account_finish (provider, res, &error))
@@ -1395,49 +1405,9 @@ remove_account_cb (GObject *source_object, GAsyncResult *res, gpointer user_data
       g_error_free (error);
     }
 
-  goa_daemon_reload_configuration (self);
-
-  account = goa_object_peek_account (data->object);
-  invocation = G_DBUS_METHOD_INVOCATION (data->invocations->data);
-  goa_account_complete_remove (account, invocation);
-
-  if (g_ptr_array_remove (self->accounts_needing_attention, account))
-    goa_daemon_update_notification (self);
-
-  g_task_return_boolean (task, TRUE);
-  g_object_unref (task);
-}
-
-static gboolean
-on_account_handle_remove (GoaAccount            *account,
-                          GDBusMethodInvocation *invocation,
-                          gpointer               user_data)
-{
-  GoaDaemon *self = GOA_DAEMON (user_data);
-  GoaObject *object;
-  GoaProvider *provider = NULL;
-  GKeyFile *key_file = NULL;
-  GTask *task = NULL;
-  ObjectInvocationData *data;
-  const gchar *provider_type = NULL;
-  gchar *group = NULL;
-  GError *error;
-
-  if (goa_account_get_is_locked (account))
-    {
-      error = NULL;
-      g_set_error_literal (&error,
-                           GOA_ERROR,
-                           GOA_ERROR_NOT_SUPPORTED,
-                           _("IsLocked property is set for account"));
-      g_dbus_method_invocation_take_error (invocation, error);
-      goto out;
-    }
-
   /* update key-file - right now we only support removing the account
    * if the entry is in ~/.config/goa-1.0/accounts.conf
    */
-
   key_file = g_key_file_new ();
 
   error = NULL;
@@ -1467,6 +1437,51 @@ on_account_handle_remove (GoaAccount            *account,
       goto out;
     }
 
+  error = NULL;
+  if (!goa_utils_delete_credentials_for_account_sync (provider, account, NULL, &error))
+    {
+      g_dbus_method_invocation_take_error (invocation, error);
+      goto out;
+    }
+
+  goa_daemon_reload_configuration (self);
+
+  goa_account_complete_remove (account, invocation);
+
+  if (g_ptr_array_remove (self->accounts_needing_attention, account))
+    goa_daemon_update_notification (self);
+
+ out:
+  g_clear_pointer (&key_file, g_key_file_unref);
+  g_free (group);
+  g_task_return_boolean (task, TRUE);
+  g_object_unref (task);
+}
+
+static gboolean
+on_account_handle_remove (GoaAccount            *account,
+                          GDBusMethodInvocation *invocation,
+                          gpointer               user_data)
+{
+  GoaDaemon *self = GOA_DAEMON (user_data);
+  GoaObject *object;
+  GoaProvider *provider = NULL;
+  GTask *task = NULL;
+  ObjectInvocationData *data;
+  const gchar *provider_type = NULL;
+  GError *error;
+
+  if (goa_account_get_is_locked (account))
+    {
+      error = NULL;
+      g_set_error_literal (&error,
+                           GOA_ERROR,
+                           GOA_ERROR_NOT_SUPPORTED,
+                           _("IsLocked property is set for account"));
+      g_dbus_method_invocation_take_error (invocation, error);
+      goto out;
+    }
+
   provider_type = goa_account_get_provider_type (account);
   if (provider_type == NULL)
     {
@@ -1492,13 +1507,6 @@ on_account_handle_remove (GoaAccount            *account,
       goto out;
     }
 
-  error = NULL;
-  if (!goa_utils_delete_credentials_for_account_sync (provider, account, NULL, &error))
-    {
-      g_dbus_method_invocation_take_error (invocation, error);
-      goto out;
-    }
-
   object = GOA_OBJECT (g_dbus_interface_get_object (G_DBUS_INTERFACE (account)));
   data = object_invocation_data_new (object, invocation);
 
@@ -1510,8 +1518,6 @@ on_account_handle_remove (GoaAccount            *account,
  out:
   g_clear_object (&provider);
   g_clear_object (&task);
-  g_clear_pointer (&key_file, g_key_file_unref);
-  g_free (group);
   return TRUE; /* invocation was handled */
 }
 
