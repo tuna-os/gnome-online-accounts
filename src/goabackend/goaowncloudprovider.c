@@ -38,6 +38,12 @@
 
 #define LOGINFLOW2_PATH          "index.php/login/v2"
 #define LOGINFLOW2_POLL_INTERVAL (5)
+#define APP_PASSWORD_PATH        "/ocs/v2.php/core/apppassword"
+
+/* Seconds. Account.Remove waits for the server, so this has to stay well
+ * below the 25 seconds after which a D-Bus caller gives up.
+ */
+#define APP_PASSWORD_TIMEOUT     (10)
 
 struct _GoaOwncloudProvider
 {
@@ -1232,6 +1238,327 @@ refresh_account (GoaProvider         *provider,
 
 /* ---------------------------------------------------------------------------------------------------- */
 
+typedef struct
+{
+  SoupSession *session;
+  GCancellable *cancellable;
+  gboolean accept_ssl_errors;
+  unsigned int timeout_id;
+  GUri *uri;
+  char *authorization;
+} RemoveAccountData;
+
+static void
+remove_account_data_free (gpointer user_data)
+{
+  RemoveAccountData *data = user_data;
+
+  g_clear_handle_id (&data->timeout_id, g_source_remove);
+  g_clear_object (&data->cancellable);
+  g_clear_object (&data->session);
+  g_clear_pointer (&data->uri, g_uri_unref);
+  g_clear_pointer (&data->authorization, g_free);
+  g_free (data);
+}
+
+static void
+remove_account_timeout_cb (gpointer user_data)
+{
+  RemoveAccountData *data = user_data;
+
+  data->timeout_id = 0;
+  g_cancellable_cancel (data->cancellable);
+}
+
+static gboolean
+remove_account_accept_certificate (SoupMessage          *msg,
+                                   GTlsCertificate      *cert,
+                                   GTlsCertificateFlags  cert_flags,
+                                   gpointer              user_data)
+{
+  GTask *task = G_TASK (user_data);
+  RemoveAccountData *data = g_task_get_task_data (task);
+
+  return data->accept_ssl_errors || cert_flags == 0;
+}
+
+static GUri *
+get_app_password_uri (const char  *webdav_uri,
+                      GError     **error)
+{
+  g_autoptr(GUri) uri = NULL;
+  g_autofree char *base_path = NULL;
+  g_autofree char *path = NULL;
+  const char *script;
+
+  uri = g_uri_parse (webdav_uri, SOUP_HTTP_URI_FLAGS, error);
+  if (uri == NULL)
+    return NULL;
+
+  /* The server may be installed in a subdirectory, which is whatever comes
+   * before "/remote.php"; see migrate_account().
+   */
+  script = strstr (g_uri_get_path (uri), "/remote.php");
+  if (script == NULL || g_uri_get_host (uri) == NULL)
+    {
+      g_set_error_literal (error,
+                           GOA_ERROR,
+                           GOA_ERROR_FAILED,
+                           "The account has no Nextcloud server address");
+      return NULL;
+    }
+
+  base_path = g_strndup (g_uri_get_path (uri), script - g_uri_get_path (uri));
+  path = g_strconcat (base_path, APP_PASSWORD_PATH, NULL);
+
+  return g_uri_build (SOUP_HTTP_URI_FLAGS,
+                      g_uri_get_scheme (uri),
+                      NULL,
+                      g_uri_get_host (uri),
+                      g_uri_get_port (uri),
+                      path,
+                      NULL,
+                      NULL);
+}
+
+/* Returns the address @msg was redirected to if that is the same resource of
+ * the same host over https, or %NULL. The port is free, because it changes
+ * with the scheme.
+ */
+static GUri *
+get_https_upgrade (SoupMessage *msg)
+{
+  GUri *uri = soup_message_get_uri (msg);
+  g_autoptr(GUri) target = NULL;
+  const char *location;
+
+  if (!SOUP_STATUS_IS_REDIRECTION (soup_message_get_status (msg)))
+    return NULL;
+
+  location = soup_message_headers_get_one (soup_message_get_response_headers (msg), "Location");
+  if (location == NULL)
+    return NULL;
+
+  target = g_uri_parse_relative (uri, location, SOUP_HTTP_URI_FLAGS, NULL);
+  if (target == NULL
+      || g_strcmp0 (g_uri_get_scheme (target), "https") != 0
+      || g_uri_get_host (target) == NULL
+      || g_ascii_strcasecmp (g_uri_get_host (target), g_uri_get_host (uri)) != 0
+      || g_strcmp0 (g_uri_get_path (target), g_uri_get_path (uri)) != 0)
+    return NULL;
+
+  return g_steal_pointer (&target);
+}
+
+static void remove_account_probe_cb (SoupSession  *session,
+                                     GAsyncResult *result,
+                                     gpointer      user_data);
+static void remove_account_delete_cb (SoupSession  *session,
+                                      GAsyncResult *result,
+                                      gpointer      user_data);
+
+static void
+remove_account_send (GTask    *task,
+                     gboolean  with_credentials)
+{
+  RemoveAccountData *data = g_task_get_task_data (task);
+  g_autoptr(SoupMessage) msg = NULL;
+  SoupMessageHeaders *headers;
+
+  msg = soup_message_new_from_uri (SOUP_METHOD_DELETE, data->uri);
+
+  /* libsoup would follow a redirect to any address; see get_https_upgrade().
+   */
+  soup_message_add_flags (msg, SOUP_MESSAGE_NO_REDIRECT);
+
+  /* The OCS API answers 401 without a challenge, so the "authenticate"
+   * signal would never be emitted.
+   */
+  headers = soup_message_get_request_headers (msg);
+  soup_message_headers_replace (headers, "OCS-APIRequest", "true");
+  if (with_credentials)
+    soup_message_headers_replace (headers, "Authorization", data->authorization);
+
+  g_signal_connect_object (msg,
+                           "accept-certificate",
+                           G_CALLBACK (remove_account_accept_certificate),
+                           task,
+                           G_CONNECT_DEFAULT);
+  soup_session_send_and_read_async (data->session,
+                                    msg,
+                                    G_PRIORITY_DEFAULT,
+                                    data->cancellable,
+                                    (GAsyncReadyCallback) (with_credentials
+                                                           ? remove_account_delete_cb
+                                                           : remove_account_probe_cb),
+                                    g_object_ref (task));
+}
+
+static void
+remove_account_return_send_error (GTask  *task,
+                                  GError *error)
+{
+  RemoveAccountData *data = g_task_get_task_data (task);
+
+  if (data->timeout_id == 0 && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    {
+      g_clear_error (&error);
+      g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "The server did not answer in time");
+    }
+
+  g_task_return_error (task, error);
+}
+
+/* The answer to the request without credentials, for an account with an http
+ * address. Unless it is a redirect, the server is really used over http.
+ */
+static void
+remove_account_probe_cb (SoupSession  *session,
+                         GAsyncResult *result,
+                         gpointer      user_data)
+{
+  g_autoptr(GTask) task = G_TASK (g_steal_pointer (&user_data));
+  RemoveAccountData *data = g_task_get_task_data (task);
+  g_autoptr(GBytes) body = NULL;
+  g_autoptr(GUri) upgrade = NULL;
+  g_autoptr(GError) error = NULL;
+  SoupMessage *msg;
+
+  body = soup_session_send_and_read_finish (session, result, &error);
+  if (body == NULL)
+    {
+      remove_account_return_send_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  msg = soup_session_get_async_result_message (session, result);
+  upgrade = get_https_upgrade (msg);
+  if (upgrade != NULL)
+    {
+      g_clear_pointer (&data->uri, g_uri_unref);
+      data->uri = g_steal_pointer (&upgrade);
+    }
+  else if (SOUP_STATUS_IS_REDIRECTION (soup_message_get_status (msg)))
+    {
+      goa_utils_set_error_soup (&error, msg);
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  remove_account_send (task, TRUE);
+}
+
+static void
+remove_account_delete_cb (SoupSession  *session,
+                          GAsyncResult *result,
+                          gpointer      user_data)
+{
+  g_autoptr(GTask) task = G_TASK (g_steal_pointer (&user_data));
+  g_autoptr(GBytes) body = NULL;
+  g_autoptr(GError) error = NULL;
+  SoupMessage *msg;
+
+  body = soup_session_send_and_read_finish (session, result, &error);
+  if (body == NULL)
+    {
+      remove_account_return_send_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  msg = soup_session_get_async_result_message (session, result);
+  switch (soup_message_get_status (msg))
+    {
+    case SOUP_STATUS_OK:
+      break;
+
+    case SOUP_STATUS_UNAUTHORIZED:
+    case SOUP_STATUS_FORBIDDEN:
+      /* The password was already revoked or changed (401), or it is not an
+       * app password (403). Either way there is nothing left to delete.
+       */
+      g_message ("Nextcloud account removed without deleting an app password: the server answered %u",
+                 soup_message_get_status (msg));
+      break;
+
+    default:
+      goa_utils_set_error_soup (&error, msg);
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  g_task_return_boolean (task, TRUE);
+}
+
+/* Login Flow v2 creates an app password for the account, which stays valid
+ * on the server until it is deleted there.
+ *
+ * See: https://docs.nextcloud.com/server/latest/developer_manual/client_apis/LoginFlow/
+ */
+static void
+remove_account (GoaProvider          *provider,
+                GoaObject            *object,
+                GCancellable         *cancellable,
+                GAsyncReadyCallback   callback,
+                gpointer              user_data)
+{
+  g_autoptr(GTask) task = NULL;
+  g_autoptr(GUri) app_password_uri = NULL;
+  g_autofree char *uri = NULL;
+  g_autofree char *username = NULL;
+  g_autofree char *password = NULL;
+  g_autofree char *userpass = NULL;
+  g_autofree char *encoded = NULL;
+  g_autoptr(GError) error = NULL;
+  RemoveAccountData *data;
+
+  task = g_task_new (provider, cancellable, callback, user_data);
+  g_task_set_source_tag (task, remove_account);
+
+  if (!goa_utils_get_credentials (provider, object, "password", &username, &password, cancellable, &error))
+    {
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  uri = goa_util_lookup_keyfile_string (object, "Uri");
+  app_password_uri = get_app_password_uri (uri != NULL ? uri : "", &error);
+  if (app_password_uri == NULL)
+    {
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  userpass = g_strconcat (username, ":", password, NULL);
+  encoded = g_base64_encode ((const guchar *) userpass, strlen (userpass));
+
+  data = g_new0 (RemoveAccountData, 1);
+  data->uri = g_steal_pointer (&app_password_uri);
+  data->authorization = g_strconcat ("Basic ", encoded, NULL);
+  data->session = soup_session_new ();
+  data->cancellable = g_cancellable_new ();
+  data->accept_ssl_errors = goa_util_lookup_keyfile_boolean (object, "AcceptSslErrors");
+  data->timeout_id = g_timeout_add_seconds_once (APP_PASSWORD_TIMEOUT, remove_account_timeout_cb, data);
+  g_task_set_task_data (task, data, remove_account_data_free);
+
+  /* A server behind an http address may redirect to https. Find out before
+   * the credentials are sent in the clear.
+   */
+  remove_account_send (task, g_strcmp0 (g_uri_get_scheme (data->uri), "https") == 0);
+}
+
+static gboolean
+remove_account_finish (GoaProvider   *provider,
+                       GAsyncResult  *result,
+                       GError       **error)
+{
+  g_return_val_if_fail (g_task_is_valid (result, provider), FALSE);
+  g_return_val_if_fail (g_task_get_source_tag (G_TASK (result)) == remove_account, FALSE);
+
+  return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
+
 static void
 goa_owncloud_provider_init (GoaOwncloudProvider *self)
 {
@@ -1252,5 +1579,7 @@ goa_owncloud_provider_class_init (GoaOwncloudProviderClass *klass)
 
   provider_class->add_account                = add_account;
   provider_class->refresh_account            = refresh_account;
+  provider_class->remove_account             = remove_account;
+  provider_class->remove_account_finish      = remove_account_finish;
 }
 

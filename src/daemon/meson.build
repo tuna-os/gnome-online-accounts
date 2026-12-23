@@ -18,7 +18,7 @@ cflags = [
   '-DPACKAGE_LOCALE_DIR="@0@"'.format(goa_localedir),
 ]
 
-executable(
+goa_daemon = executable(
   name,
   sources,
   include_directories: common_incs,
@@ -27,3 +27,14 @@ executable(
   install: true,
   install_dir: goa_libexecdir
 )
+
+# Skipped when dbus-run-session, gdbus or gnome-keyring-daemon is missing.
+python3 = find_program('python3', required: false)
+if enable_owncloud and python3.found()
+  test(
+    'nextcloud-remove',
+    python3,
+    args: [files('test-nextcloud-remove.py'), goa_daemon],
+    timeout: 120,
+  )
+endif
