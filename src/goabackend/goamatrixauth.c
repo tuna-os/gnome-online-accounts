@@ -48,6 +48,8 @@ goa_matrix_tokens_free (GoaMatrixTokens *tokens)
 
   g_free (tokens->access_token);
   g_free (tokens->refresh_token);
+  g_free (tokens->token_type);
+  g_free (tokens->scope);
   g_free (tokens);
 }
 
@@ -670,6 +672,8 @@ token_request (SoupSession   *session,
   tokens = g_new0 (GoaMatrixTokens, 1);
   tokens->access_token = dup_string_member (response, "access_token");
   tokens->refresh_token = dup_string_member (response, "refresh_token");
+  tokens->token_type = dup_string_member (response, "token_type");
+  tokens->scope = dup_string_member (response, "scope");
   if (json_object_has_member (response, "expires_in"))
     tokens->expires_in = json_object_get_int_member (response, "expires_in");
 
@@ -836,9 +840,12 @@ struct _GoaMatrixLoopback
 
   GMutex        lock;
   GCond         cond;
+  char         *expected_state;   /* nullable: accept any */
+  char         *expected_issuer;  /* nullable: do not check */
   gboolean      received;
   char         *code;
   char         *state;
+  char         *issuer;
   char         *error;
   char         *error_description;
 };
@@ -859,7 +866,9 @@ loopback_callback (SoupServer        *server,
   g_autofree char *html = NULL;
   const char *code = query ? g_hash_table_lookup (query, "code") : NULL;
   const char *state = query ? g_hash_table_lookup (query, "state") : NULL;
+  const char *issuer = query ? g_hash_table_lookup (query, "iss") : NULL;
   const char *err = query ? g_hash_table_lookup (query, "error") : NULL;
+  gboolean accepted;
 
   if (soup_server_message_get_method (msg) != SOUP_METHOD_GET)
     {
@@ -868,18 +877,24 @@ loopback_callback (SoupServer        *server,
     }
 
   g_mutex_lock (&self->lock);
-  if (!self->received && (code != NULL || err != NULL))
+  accepted = code != NULL
+             && (self->expected_state == NULL || g_strcmp0 (state, self->expected_state) == 0)
+             && (self->expected_issuer == NULL || g_strcmp0 (issuer, self->expected_issuer) == 0);
+  if (!self->received
+      && (self->expected_state == NULL || g_strcmp0 (state, self->expected_state) == 0)
+      && (code != NULL || err != NULL))
     {
       self->received = TRUE;
       self->code = g_strdup (code);
       self->state = g_strdup (state);
+      self->issuer = g_strdup (issuer);
       self->error = g_strdup (err);
       self->error_description = g_strdup (query ? g_hash_table_lookup (query, "error_description") : NULL);
       g_cond_broadcast (&self->cond);
     }
   g_mutex_unlock (&self->lock);
 
-  if (code != NULL)
+  if (accepted)
     html = g_strdup_printf (RESPONSE_HTML, "You are signed in",
                             "You can close this window and return to Settings.");
   else
@@ -959,6 +974,41 @@ goa_matrix_loopback_get_registered_uri (GoaMatrixLoopback *self)
   return "http://127.0.0.1/callback";
 }
 
+/* Optional, before the browser opens: ignore every response that does not
+ * carry @state, and tell the person that sign-in did not finish when the
+ * response names another issuer than @issuer. The caller must still check
+ * goa_matrix_loopback_get_response_issuer().
+ */
+void
+goa_matrix_loopback_expect (GoaMatrixLoopback *self,
+                            const char        *state,
+                            const char        *issuer)
+{
+  g_mutex_lock (&self->lock);
+  g_free (self->expected_state);
+  self->expected_state = g_strdup (state);
+  g_free (self->expected_issuer);
+  self->expected_issuer = g_strdup (issuer);
+  g_mutex_unlock (&self->lock);
+}
+
+/* RFC 9207: whether a response arrived, and the iss it carried (NULL when
+ * it had none). It applies to error responses too.
+ */
+gboolean
+goa_matrix_loopback_get_response_issuer (GoaMatrixLoopback  *self,
+                                         char              **out_issuer)
+{
+  gboolean received;
+
+  g_mutex_lock (&self->lock);
+  received = self->received;
+  *out_issuer = g_strdup (self->issuer);
+  g_mutex_unlock (&self->lock);
+
+  return received;
+}
+
 char *
 goa_matrix_loopback_wait (GoaMatrixLoopback  *self,
                           const char         *expected_state,
@@ -1025,6 +1075,9 @@ goa_matrix_loopback_free (GoaMatrixLoopback *self)
   g_free (self->redirect_uri);
   g_free (self->code);
   g_free (self->state);
+  g_free (self->issuer);
+  g_free (self->expected_state);
+  g_free (self->expected_issuer);
   g_free (self->error);
   g_free (self->error_description);
   g_mutex_clear (&self->lock);

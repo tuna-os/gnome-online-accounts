@@ -130,6 +130,18 @@ test_matrix_auth = executable(
 )
 test('matrix-auth', test_matrix_auth, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
+# The mail provider's protocol half, against a fake authorization server.
+# It joins libgoa_backend_sources together with the provider.
+test_mail_oauth = executable(
+  'test-mail-oauth',
+  files('test-mail-oauth.c', 'goamailoauth.c', 'goamatrixauth.c'),
+  include_directories: incs,
+  dependencies: [gio_dep, json_glib_dep, libsoup_dep],
+  c_args: cflags,
+  install: false,
+)
+test('mail-oauth', test_mail_oauth, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
+
 pkg.generate(
   libraries: libgoa_backend,
   version: goa_version,
