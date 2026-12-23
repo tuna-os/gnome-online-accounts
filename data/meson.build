@@ -44,6 +44,17 @@ if enable_goabackend
   )
 endif
 
+# What a sandboxed app may get credentials for (src/daemon/goacallerfilter.c).
+if enable_goabackend
+  install_data(
+    'sandbox-grants.d/co.hyprlab.Hylki.conf',
+    'sandbox-grants.d/org.gnome.Evolution.conf',
+    'sandbox-grants.d/org.gnome.Geary.conf',
+    'sandbox-grants.d/org.tunaos.lifafa.conf',
+    install_dir: goa_datadir / 'goa-1.0' / 'sandbox-grants.d',
+  )
+endif
+
 daemon_conf = configuration_data()
 daemon_conf.set('libexecdir', goa_libexecdir)
 i18n.merge_file(

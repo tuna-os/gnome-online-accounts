@@ -26,6 +26,7 @@
 #include <rest/rest-proxy.h>
 #include <libsoup/soup.h>
 
+#include "goacallerfilter.h"
 #include "goadaemon.h"
 #include "goa/goa.h"
 #include "goabackend/goabackend.h"
@@ -47,6 +48,7 @@ struct _GoaDaemon
   GNetworkMonitor *network_monitor;
 
   GDBusObjectManagerServer *object_manager;
+  GoaCallerFilter *caller_filter;
 
   GoaManager *manager;
 
@@ -158,6 +160,7 @@ goa_daemon_finalize (GObject *object)
   g_free (self->home_conf_file_path);
   g_object_unref (self->manager);
   g_object_unref (self->object_manager);
+  goa_caller_filter_unref (self->caller_filter);
   g_object_unref (self->connection);
   g_queue_free_full (self->ensure_credentials_queue, g_object_unref);
 
@@ -276,6 +279,9 @@ goa_daemon_init (GoaDaemon *self)
   goa_error_quark ();
 
   goa_provider_ensure_builtins_loaded ();
+
+  /* Which accounts a sandboxed app gets credentials for */
+  self->caller_filter = goa_caller_filter_new ("/proc", ADMIN_GRANTS_DIR, SHIPPED_GRANTS_DIR);
 
   /* Create object manager */
   self->object_manager = g_dbus_object_manager_server_new ("/org/gnome/OnlineAccounts");
@@ -802,6 +808,8 @@ process_config_entries (GoaDaemon  *self,
       g_warn_if_fail (key_file_data != NULL);
 
       object = goa_object_skeleton_new (object_path);
+      /* Before the object has any interface, and so before it is exported. */
+      goa_caller_filter_attach (self->caller_filter, G_DBUS_OBJECT_SKELETON (object));
       if (update_account_object (self,
                                  object,
                                  key_file_data->path,

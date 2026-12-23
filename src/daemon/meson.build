@@ -1,6 +1,7 @@
 name = 'goa-daemon'
 
 sources = files(
+  'goacallerfilter.c',
   'goadaemon.c',
   'main.c'
 )
@@ -16,6 +17,8 @@ cflags = [
   '-DGOA_BACKEND_API_IS_SUBJECT_TO_CHANGE',
   '-DGOA_BACKEND_COMPILATION',
   '-DPACKAGE_LOCALE_DIR="@0@"'.format(goa_localedir),
+  '-DADMIN_GRANTS_DIR="@0@"'.format(goa_sysconfdir / 'goa-1.0' / 'sandbox-grants.d'),
+  '-DSHIPPED_GRANTS_DIR="@0@"'.format(goa_datadir / 'goa-1.0' / 'sandbox-grants.d'),
 ]
 
 goa_daemon = executable(
@@ -48,3 +51,17 @@ if enable_mail_oauth and python3.found()
     timeout: 240,
   )
 endif
+
+# The caller filter on a private bus, with a fake /proc. It needs dbus-daemon.
+test_caller_filter = executable(
+  'test-caller-filter',
+  files('test-caller-filter.c', 'goacallerfilter.c'),
+  include_directories: common_incs,
+  dependencies: [libgoa_dep, gio_unix_dep],
+  c_args: [
+    '-DG_LOG_DOMAIN="@0@"'.format(name),
+    '-DGOA_API_IS_SUBJECT_TO_CHANGE',
+    '-DSHIPPED_GRANTS_DIR="@0@"'.format(meson.project_source_root() / 'data' / 'sandbox-grants.d'),
+  ],
+)
+test('caller-filter', test_caller_filter, env: ['G_DEBUG=fatal-warnings'], timeout: 120)

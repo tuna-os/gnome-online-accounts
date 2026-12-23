@@ -32,6 +32,7 @@ goa_libdir = join_paths(goa_prefix, get_option('libdir'))
 goa_libexecdir = join_paths(goa_prefix, get_option('libexecdir'))
 goa_localedir = join_paths(goa_prefix, get_option('localedir'))
 goa_mandir = join_paths(goa_prefix, get_option('mandir'))
+goa_sysconfdir = join_paths(goa_prefix, get_option('sysconfdir'))
 
 goa_pkgdatadir = join_paths(goa_datadir, meson.project_name())
 goa_pkgincludedir = join_paths(goa_includedir, goa_api_name)
