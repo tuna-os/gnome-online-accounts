@@ -217,8 +217,10 @@ set_oauth_error (GError     **error,
   g_autofree char *description = object ? dup_string_member (object, "error_description") : NULL;
   int domain_code = G_IO_ERROR_FAILED;
 
-  /* invalid_grant is the one that means "sign in again". */
-  if (g_strcmp0 (code, "invalid_grant") == 0 || status == 401)
+  /* These mean "sign in again": the grant is gone, or the server forgot the
+   * client, which it may say with a 400 instead of a 401.
+   */
+  if (g_strcmp0 (code, "invalid_grant") == 0 || g_strcmp0 (code, "invalid_client") == 0 || status == 401)
     domain_code = G_IO_ERROR_PERMISSION_DENIED;
 
   g_set_error (error, G_IO_ERROR, domain_code,

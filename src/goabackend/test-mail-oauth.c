@@ -42,6 +42,7 @@ typedef struct
   const char   *granted_scope;
   const char   *token_type;
   const char   *redirect_path;      /* answer 307 here */
+  const char   *token_error;        /* the token endpoint's only answer */
   IssMode       iss_mode;
   gboolean      deny;
   gboolean      forge_first;        /* a foreign response arrives first */
@@ -54,10 +55,12 @@ typedef struct
   char         *query_scope;
   char         *query_prompt;
   char         *query_login_hint;
+  char         *query_resources;    /* in order, separated by spaces */
   char         *refresh_token;      /* the one valid now */
   guint         serial;
   guint         token_requests;
   guint         redirected_requests;
+  guint         registrations;
 } Fake;
 
 /* ---------------------------------------------------------------------------------------------------- */
@@ -131,6 +134,7 @@ handle_register (Fake              *fake,
   g_autofree char *seen = NULL;
   g_autofree char *response = NULL;
 
+  fake->registrations++;
   g_assert_cmpstr (soup_message_headers_get_content_type (soup_server_message_get_request_headers (msg), NULL),
                    ==, "application/json");
   g_assert_cmpstr (json_object_get_string_member (request, "token_endpoint_auth_method"), ==, "none");
@@ -150,6 +154,28 @@ handle_register (Fake              *fake,
   response = g_strdup_printf ("{\"client_id\":\"" CLIENT_ID "\"%s}",
                               fake->registration_json != NULL ? fake->registration_json : "");
   respond_json (msg, 201, response);
+}
+
+/* Every value of @name in a query or form, in order, separated by spaces.
+ * soup_form_decode() keeps only one.
+ */
+static char *
+all_values (const char *encoded,
+            const char *name)
+{
+  GString *values = g_string_new (NULL);
+  GUriParamsIter iter;
+  char *key, *value;
+
+  g_uri_params_iter_init (&iter, encoded, -1, "&", G_URI_PARAMS_WWW_FORM);
+  while (g_uri_params_iter_next (&iter, &key, &value, NULL))
+    {
+      if (g_str_equal (key, name))
+        g_string_append_printf (values, "%s%s", values->len > 0 ? " " : "", value);
+      g_free (key);
+      g_free (value);
+    }
+  return g_string_free (values, FALSE);
 }
 
 static void
@@ -175,6 +201,8 @@ handle_authorize (Fake              *fake,
   fake->query_prompt = g_strdup (g_hash_table_lookup (query, "prompt"));
   g_free (fake->query_login_hint);
   fake->query_login_hint = g_strdup (g_hash_table_lookup (query, "login_hint"));
+  g_free (fake->query_resources);
+  fake->query_resources = all_values (g_uri_get_query (soup_server_message_get_uri (msg)), "resource");
 
   location = g_string_new (fake->redirect_uri);
   g_string_append_printf (location, "?%s&state=%s",
@@ -243,6 +271,17 @@ handle_token (Fake              *fake,
   g_autofree char *json = NULL;
 
   fake->token_requests++;
+  /* Optional here (sections 6.1 and 6.3 of the draft): without it, the
+   * token is for every resource that was authorized.
+   */
+  g_assert_false (g_hash_table_contains (form, "resource"));
+  if (fake->token_error != NULL)
+    {
+      g_autofree char *refusal = g_strdup_printf ("{\"error\":\"%s\"}", fake->token_error);
+
+      respond_json (msg, 400, refusal);
+      return;
+    }
   if (!grant_is_valid (fake, form))
     {
       respond_json (msg, 400, "{\"error\":\"invalid_grant\"}");
@@ -411,6 +450,7 @@ fake_free (Fake *fake)
   g_free (fake->query_scope);
   g_free (fake->query_prompt);
   g_free (fake->query_login_hint);
+  g_free (fake->query_resources);
   g_free (fake->refresh_token);
   g_free (fake);
 }
@@ -445,11 +485,13 @@ discover (Fake *fake)
 }
 
 static GoaMatrixTokens *
-sign_in (Fake    *fake,
-         GError **error)
+sign_in_with_hosts (Fake               *fake,
+                    const char * const *hosts,
+                    GError            **error)
 {
   g_autoptr(GoaMailOAuthServer) server = discover (fake);
-  g_autoptr(GoaMailOAuthSignIn) flow = goa_mail_oauth_sign_in_new (server, "alice@example.org", NULL, error);
+  g_autoptr(GoaMailOAuthSignIn) flow = goa_mail_oauth_sign_in_new (server, hosts, "alice@example.org",
+                                                                     NULL, error);
   g_autofree char *page = NULL;
   gboolean good = !fake->deny && fake->iss_mode == ISS_RIGHT;
 
@@ -473,6 +515,16 @@ sign_in (Fake    *fake,
   g_assert_nonnull (strstr (page, good ? "You are signed in" : "Sign-in did not finish"));
 
   return goa_mail_oauth_sign_in_finish (flow, 10, NULL, error);
+}
+
+static GoaMatrixTokens *
+sign_in (Fake    *fake,
+         GError **error)
+{
+  /* The fake issuer is an IP address, so the mail hosts are the same one. */
+  const char *hosts[] = { "127.0.0.1", "127.0.0.1", NULL };
+
+  return sign_in_with_hosts (fake, hosts, error);
 }
 
 static GoaMatrixTokens *
@@ -747,6 +799,189 @@ test_https_issuer_needs_https_endpoints (void)
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
+/* Resource servers (sections 5.2 and 7.1 of the draft) */
+
+static void
+test_host_from_input (void)
+{
+  struct { const char *input; const char *host; } valid[] = {
+    { "imap.example.org", "imap.example.org" },
+    { " IMAP.Example.ORG ", "imap.example.org" },
+    { "imap.b\303\274cher.org", "imap.xn--bcher-kva.org" },
+    { "IMAP.XN--BCHER-KVA.org", "imap.xn--bcher-kva.org" },
+    { "mail", "mail" },
+    { "localhost", "localhost" },
+    { "127.0.0.1", "127.0.0.1" },
+    { "::1", "::1" },
+    { "[2001:DB8:0::1]", "2001:db8::1" },
+  };
+  const char *invalid[] = {
+    NULL, "", " ", "https://imap.example.org", "imap.example.org/", "imap.example.org/inbox",
+    "alice@imap.example.org", "imap.example.org:993", "[::1]:993", "[imap.example.org]", "[::1",
+    "imap example.org", "imap.example.org?x", "imap.example.org#x", "imap%2eexample.org",
+    "imap..example.org", ".example.org", "example.org.", "-imap.example.org", "imap-.example.org",
+    "imap.example.org\nevil", "imap\\example.org", "1.2.3", "0x7f.1", "imap.example.org,evil.org",
+    "imap.\377.org", "fe80::1%eth0",
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (valid); i++)
+    {
+      g_autoptr(GError) error = NULL;
+      g_autofree char *host = goa_mail_oauth_host_from_input (valid[i].input, &error);
+
+      g_assert_no_error (error);
+      g_assert_cmpstr (host, ==, valid[i].host);
+    }
+  for (gsize i = 0; i < G_N_ELEMENTS (invalid); i++)
+    {
+      g_autoptr(GError) error = NULL;
+
+      g_assert_null (goa_mail_oauth_host_from_input (invalid[i], &error));
+      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    }
+}
+
+static void
+test_resources (void)
+{
+  const struct {
+    const char *issuer;
+    const char *protected_resources;    /* NULL when absent */
+    const char *imap, *smtp;
+    const char *resources;              /* NULL when refused */
+  } cases[] = {
+    /* Listed: the entry itself is the value. */
+    { "https://auth.example.net", "[\"imap.example.org\",\"smtp.example.org\"]",
+      "imap.example.org", "smtp.example.org", "imap.example.org smtp.example.org" },
+    { "https://auth.example.net", "[\"https://dav.example.org\",7,null,\"Mail.B\303\274cher.org\"]",
+      "mail.xn--bcher-kva.org", "MAIL.b\303\274cher.org", "Mail.B\303\274cher.org" },
+    { "https://auth.example.net", "[\"192.0.2.1\"]", "192.0.2.1", "192.0.2.1", "192.0.2.1" },
+    /* Not listed, also when the domain is the issuer's. */
+    { "https://auth.example.org", "[\"imap.example.org\"]", "imap.example.org", "smtp.example.org", NULL },
+    { "https://auth.example.org", "[]", "imap.example.org", "imap.example.org", NULL },
+    { "https://auth.example.org", "\"imap.example.org\"", "imap.example.org", "imap.example.org", NULL },
+    { "https://auth.example.org", "null", "imap.example.org", "imap.example.org", NULL },
+    { "https://auth.example.org", "[\"example.org\",\"https://imap.example.org\",\"imap.example.org:993\"]",
+      "imap.example.org", "imap.example.org", NULL },
+    /* No list: the same registrable domain. */
+    { "https://auth.example.org", NULL, "imap.example.org", "smtp.example.org",
+      "imap.example.org smtp.example.org" },
+    { "https://Auth.Example.org/acme", NULL, "mail.example.org", "MAIL.example.org", "mail.example.org" },
+    { "https://example.co.uk", NULL, "mail.example.co.uk", "mail.example.co.uk", "mail.example.co.uk" },
+    { "https://auth.b\303\274cher.org", NULL, "mail.xn--bcher-kva.org", "mail.b\303\274cher.org",
+      "mail.xn--bcher-kva.org" },
+    { "https://auth.example.org", NULL, "imap.example.org", "smtp.example.net", NULL },
+    { "https://auth.example.org", NULL, "imap.evil-example.org", "imap.example.org", NULL },
+    { "https://auth.example.org", NULL, "auth.example.org.evil.net", "imap.example.org", NULL },
+    /* A public suffix is nobody's domain. */
+    { "https://auth.co.uk", NULL, "mail.co.uk", "mail.co.uk", NULL },
+    { "https://alice.github.io", NULL, "mallory.github.io", "mallory.github.io", NULL },
+    { "https://co.uk", NULL, "co.uk", "co.uk", NULL },
+    { "https://auth.corp.internal", NULL, "mail.corp.internal", "mail.corp.internal", NULL },
+    { "https://auth", NULL, "auth", "auth", NULL },
+    /* An address has no domain: only the same one will do. */
+    { "https://192.0.2.1", NULL, "192.0.2.1", "192.0.2.1", "192.0.2.1" },
+    { "https://192.0.2.1", NULL, "192.0.2.1", "192.0.2.2", NULL },
+    { "https://192.0.2.1", NULL, "mail.example.org", "192.0.2.1", NULL },
+    { "https://[2001:db8::1]", NULL, "2001:DB8::1", "[2001:db8:0::1]", "2001:db8::1" },
+    { "http://localhost:8080", NULL, "localhost", "localhost", "localhost" },
+    { "http://localhost:8080", NULL, "127.0.0.1", "localhost", NULL },
+    { "https://auth.example.org", NULL, "imap.example.org:993", "imap.example.org", NULL },
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      Fake fake = { .override_member = cases[i].protected_resources != NULL ? "protected_resources" : NULL,
+                    .override_json = cases[i].protected_resources };
+      const char *hosts[] = { cases[i].imap, cases[i].smtp, NULL };
+      g_autoptr(JsonObject) metadata = build_metadata (&fake, cases[i].issuer, cases[i].issuer);
+      g_autoptr(GoaMailOAuthServer) server = NULL;
+      g_auto(GStrv) resources = NULL;
+      g_autofree char *joined = NULL;
+      g_autoptr(GError) error = NULL;
+
+      g_test_message ("%s %s: %s %s", cases[i].issuer, cases[i].protected_resources, hosts[0], hosts[1]);
+      server = goa_mail_oauth_server_new_from_metadata (cases[i].issuer, metadata, &error);
+      g_assert_no_error (error);
+
+      resources = goa_mail_oauth_server_dup_resources (server, hosts, &error);
+      if (cases[i].resources == NULL)
+        {
+          g_assert_null (resources);
+          g_assert_nonnull (error);
+          continue;
+        }
+      g_assert_no_error (error);
+      joined = g_strjoinv (" ", resources);
+      g_assert_cmpstr (joined, ==, cases[i].resources);
+    }
+}
+
+static void
+test_resources_are_sent (void)
+{
+  const char *two[] = { "imap.example.org", "SMTP.example.org", NULL };
+  const char *same[] = { "imap.example.org", "IMAP.example.org", NULL };
+  g_autoptr(Fake) fake = fake_new ("");
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GoaMatrixTokens) first = NULL;
+  g_autoptr(GoaMatrixTokens) second = NULL;
+
+  fake->override_member = "protected_resources";
+  fake->override_json = "[\"smtp.example.org\",\"imap.example.org\"]";
+  first = sign_in_with_hosts (fake, two, &error);
+  g_assert_no_error (error);
+  g_assert_cmpstr (fake->query_resources, ==, "imap.example.org smtp.example.org");
+
+  second = sign_in_with_hosts (fake, same, &error);
+  g_assert_no_error (error);
+  g_assert_cmpstr (fake->query_resources, ==, "imap.example.org");
+}
+
+/* A host the server has no say over ends the sign-in before the server or
+ * the browser hears of it.
+ */
+static void
+test_foreign_host_registers_nothing (void)
+{
+  const char *hosts[] = { "127.0.0.1", "smtp.example.org", NULL };
+  const char *none[] = { NULL };
+  g_autoptr(Fake) fake = fake_new ("");
+  g_autoptr(GoaMailOAuthServer) server = discover (fake);
+  g_autoptr(GError) error = NULL;
+
+  g_assert_null (goa_mail_oauth_sign_in_new (server, hosts, NULL, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_assert_nonnull (strstr (error->message, "smtp.example.org"));
+  g_clear_error (&error);
+
+  g_assert_null (goa_mail_oauth_sign_in_new (server, none, NULL, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+  g_assert_cmpuint (fake->registrations, ==, 0);
+}
+
+/* What a provider asks before it uses an endpoint from its own storage. */
+static void
+test_stored_endpoints (void)
+{
+  const struct { const char *issuer; const char *endpoint; gboolean safe; } cases[] = {
+    { "https://auth.example.org", "https://auth.example.org/token", TRUE },
+    { "https://auth.example.org", "http://auth.example.org/token", FALSE },
+    { "https://auth.example.org", "http://127.0.0.1:8080/token", FALSE },
+    { "http://127.0.0.1:8080", "http://127.0.0.1:8080/token", TRUE },
+    { "http://127.0.0.1:8080", "http://auth.example.org/token", FALSE },
+    { "http://auth.example.org", "https://auth.example.org/token", FALSE },
+    { "https://auth.example.org", "", FALSE },
+    { "https://auth.example.org", NULL, FALSE },
+    { NULL, "https://auth.example.org/token", FALSE },
+    { NULL, "http://127.0.0.1:8080/token", FALSE },
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
+    g_assert_cmpint (goa_mail_oauth_endpoint_is_safe (cases[i].issuer, cases[i].endpoint), ==, cases[i].safe);
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
 
 static void
 test_redirects_are_not_followed (void)
@@ -827,6 +1062,26 @@ test_refresh_keeps_the_old_token (void)
   g_assert_cmpstr (second->refresh_token, ==, "refresh-1");
 }
 
+/* Section 4.5 of the draft: a client id the server no longer knows needs a
+ * new registration, so a new sign-in.
+ */
+static void
+test_refresh_with_a_forgotten_client (void)
+{
+  g_autoptr(Fake) fake = fake_new ("");
+  g_autoptr(GoaMailOAuthServer) server = discover (fake);
+  g_autoptr(GError) error = NULL;
+
+  fake->token_error = "invalid_client";
+  g_assert_null (goa_mail_oauth_refresh (server, CLIENT_ID, "refresh-1", NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+  g_clear_error (&error);
+
+  fake->token_error = "temporarily_unavailable";
+  g_assert_null (goa_mail_oauth_refresh (server, CLIENT_ID, "refresh-1", NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
+}
+
 static void
 test_revoke (void)
 {
@@ -860,9 +1115,15 @@ main (int   argc,
   g_test_add_func ("/mail-oauth/metadata/requirements", test_metadata_requirements);
   g_test_add_func ("/mail-oauth/metadata/unsafe-endpoints", test_unsafe_endpoints);
   g_test_add_func ("/mail-oauth/metadata/https-issuer", test_https_issuer_needs_https_endpoints);
+  g_test_add_func ("/mail-oauth/resources/host-from-input", test_host_from_input);
+  g_test_add_func ("/mail-oauth/resources/values", test_resources);
+  g_test_add_func ("/mail-oauth/resources/sent", test_resources_are_sent);
+  g_test_add_func ("/mail-oauth/resources/foreign-host", test_foreign_host_registers_nothing);
+  g_test_add_func ("/mail-oauth/stored-endpoints", test_stored_endpoints);
   g_test_add_func ("/mail-oauth/redirects-are-not-followed", test_redirects_are_not_followed);
   g_test_add_func ("/mail-oauth/refresh/rotates", test_refresh_rotates);
   g_test_add_func ("/mail-oauth/refresh/keeps-the-old-token", test_refresh_keeps_the_old_token);
+  g_test_add_func ("/mail-oauth/refresh/forgotten-client", test_refresh_with_a_forgotten_client);
   g_test_add_func ("/mail-oauth/revoke", test_revoke);
 
   return g_test_run ();

@@ -213,6 +213,11 @@ config_h.set_quoted('GOA_MATRIX_NAME', 'matrix')
 enable_matrix = get_option('matrix')
 config_h.set('GOA_MATRIX_ENABLED', enable_matrix)
 
+# Mail with OAuth for open public clients (TunaOS addition)
+config_h.set_quoted('GOA_MAIL_OAUTH_NAME', 'mail_oauth')
+enable_mail_oauth = get_option('mail_oauth')
+config_h.set('GOA_MAIL_OAUTH_ENABLED', enable_mail_oauth)
+
 # Microsoft Graph API account
 config_h.set_quoted('GOA_MS_GRAPH_NAME', 'ms_graph')
 
@@ -290,6 +295,7 @@ summary({
     'WebDAV': enable_webdav,
     'Microsoft 365': enable_ms_graph,
     'Matrix': enable_matrix,
+    'Mail (OAuth)': enable_mail_oauth,
   },
   bool_yn: true,
   section: 'Providers',

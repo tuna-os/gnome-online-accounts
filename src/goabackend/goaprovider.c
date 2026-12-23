@@ -31,6 +31,10 @@
 #include "goamsgraphprovider.h"
 #include "goamatrixprovider.h"
 
+#ifdef GOA_MAIL_OAUTH_ENABLED
+#include "goamailoauthprovider.h"
+#endif
+
 #ifdef GOA_FEDORA_ENABLED
 #include "goafedoraprovider.h"
 #endif
@@ -1202,6 +1206,9 @@ static struct
 #endif
 #ifdef GOA_MATRIX_ENABLED
   { GOA_MATRIX_NAME, goa_matrix_provider_get_type },
+#endif
+#ifdef GOA_MAIL_OAUTH_ENABLED
+  { GOA_MAIL_OAUTH_NAME, goa_mail_oauth_provider_get_type },
 #endif
   { NULL, NULL }
 };

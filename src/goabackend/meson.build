@@ -100,6 +100,10 @@ if enable_fedora or enable_kerberos
   deps += [gcr_dep]
 endif
 
+if enable_mail_oauth
+  libgoa_backend_sources += files('goamailoauth.c', 'goamailoauthprovider.c')
+endif
+
 libgoa_backend = shared_library(
   goa_backend_api_name,
   libgoa_backend_sources,
@@ -132,7 +136,7 @@ test_matrix_auth = executable(
 test('matrix-auth', test_matrix_auth, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
 # The mail provider's protocol half, against a fake authorization server.
-# It joins libgoa_backend_sources together with the provider.
+# Built whether or not the provider is.
 test_mail_oauth = executable(
   'test-mail-oauth',
   files('test-mail-oauth.c', 'goamailoauth.c', 'goamatrixauth.c'),

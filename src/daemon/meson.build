@@ -38,3 +38,13 @@ if enable_owncloud and python3.found()
     timeout: 120,
   )
 endif
+
+# Skipped likewise.
+if enable_mail_oauth and python3.found()
+  test(
+    'mail-oauth-daemon',
+    python3,
+    args: [files('test-mail-oauth-daemon.py'), goa_daemon],
+    timeout: 240,
+  )
+endif

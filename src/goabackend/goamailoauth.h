@@ -37,6 +37,7 @@ typedef struct
   char *registration_endpoint;
   char *revocation_endpoint;     /* nullable */
   char *scope;                   /* what to register and ask for */
+  char **protected_resources;    /* nullable: NULL when the metadata has none */
 } GoaMailOAuthServer;
 
 void                goa_mail_oauth_server_free     (GoaMailOAuthServer *server);
@@ -50,12 +51,24 @@ GoaMailOAuthServer *goa_mail_oauth_discover        (const char               *is
                                                     GCancellable             *cancellable,
                                                     GError                  **error);
 
+/* Which hosts may see an access token (sections 5.2 and 7.1 of the draft). */
+char               *goa_mail_oauth_host_from_input (const char               *input,
+                                                    GError                  **error);
+char              **goa_mail_oauth_server_dup_resources (const GoaMailOAuthServer *server,
+                                                    const char * const       *mail_hosts,
+                                                    GError                  **error);
+
+/* For an endpoint that comes from the caller's own storage. */
+gboolean            goa_mail_oauth_endpoint_is_safe (const char              *issuer,
+                                                    const char               *endpoint);
+
 /* One sign-in: a fresh client registration, state, PKCE verifier and
  * loopback listener. Open the authorization URI in the browser, then finish.
  */
 typedef struct _GoaMailOAuthSignIn GoaMailOAuthSignIn;
 
 GoaMailOAuthSignIn *goa_mail_oauth_sign_in_new     (const GoaMailOAuthServer *server,
+                                                    const char * const       *mail_hosts,
                                                     const char               *login_hint,
                                                     GCancellable             *cancellable,
                                                     GError                  **error);
