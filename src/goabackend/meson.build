@@ -6,6 +6,7 @@ libgoa_backend_sources = files(
   'goabackendinit.c',
   'goadavclient.c',
   'goadavconfig.c',
+  'goadiscovery.c',
   'goaewsclient.c',
   'goaexchangeprovider.c',
   'goagoogleprovider.c',
@@ -141,6 +142,17 @@ test_mail_oauth = executable(
   install: false,
 )
 test('mail-oauth', test_mail_oauth, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
+
+# Discovery from one address, against a fake resolver and fake https servers.
+test_discovery = executable(
+  'test-discovery',
+  files('test-discovery.c', 'goadiscovery.c'),
+  include_directories: incs,
+  dependencies: [gio_dep, json_glib_dep, libsoup_dep, libxml_dep],
+  c_args: cflags,
+  install: false,
+)
+test('discovery', test_discovery, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
 pkg.generate(
   libraries: libgoa_backend,
