@@ -158,6 +158,22 @@ test_discovery = executable(
 )
 test('discovery', test_discovery, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
+# The client of the unofficial Tuta SDK's helper, against a fake helper. No
+# provider uses it yet, so only its test builds it.
+test_tuta_helper = executable(
+  'test-tuta-helper',
+  files('test-tuta-helper.c', 'goatutahelper.c'),
+  include_directories: incs,
+  dependencies: [gio_dep, json_glib_dep],
+  c_args: cflags,
+  install: false,
+)
+test('tuta-helper', test_tuta_helper,
+  args: [files('test-tuta-helper.py')],
+  env: ['G_DEBUG=fatal-warnings'],
+  timeout: 120,
+)
+
 pkg.generate(
   libraries: libgoa_backend,
   version: goa_version,
