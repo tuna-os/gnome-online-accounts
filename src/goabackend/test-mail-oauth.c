@@ -143,7 +143,7 @@ handle_register (Fake              *fake,
   g_free (fake->registered_scope);
   fake->registered_scope = g_strdup (json_object_get_string_member (request, "scope"));
   g_assert_false (json_object_has_member (request, "client_secret"));
-  g_assert_nonnull (json_object_get_string_member (request, "client_name"));
+  g_assert_cmpstr (json_object_get_string_member (request, "client_name"), ==, "Tuna Accounts");
 
   seen = json_to_string (json_object_get_member (request, "redirect_uris"), FALSE);
   g_assert_cmpstr (seen, ==, "[\"http://127.0.0.1/callback\"]");

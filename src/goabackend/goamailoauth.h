@@ -27,6 +27,9 @@
 
 G_BEGIN_DECLS
 
+/* What the server's sign-in page and its list of connected apps show. */
+#define GOA_MAIL_OAUTH_CLIENT_NAME "Tuna Accounts"
+
 #define GOA_MAIL_OAUTH_SCOPE           "urn:ietf:params:oauth:scope:mail"
 #define GOA_MAIL_OAUTH_SCOPE_CALENDARS "urn:ietf:params:oauth:scope:calendars"
 #define GOA_MAIL_OAUTH_SCOPE_CONTACTS  "urn:ietf:params:oauth:scope:contacts"

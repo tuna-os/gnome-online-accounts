@@ -780,7 +780,7 @@ register_client (const GoaMailOAuthServer  *server,
   guint status;
 
   json_builder_begin_object (builder);
-  add_string (builder, "client_name", GOA_MATRIX_CLIENT_NAME);
+  add_string (builder, "client_name", GOA_MAIL_OAUTH_CLIENT_NAME);
   add_string (builder, "client_uri", GOA_MATRIX_CLIENT_URI);
   add_string (builder, "application_type", "native");
   add_string (builder, "token_endpoint_auth_method", "none");
