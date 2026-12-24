@@ -530,6 +530,7 @@ account_data_free (gpointer user_data)
 
   g_cancellable_cancel (data->cancellable);
   g_clear_object (&data->cancellable);
+  g_clear_object (&data->dialog);
   g_clear_object (&data->client);
   g_clear_object (&data->object);
   g_free (data);
@@ -682,7 +683,7 @@ add_account (GoaProvider         *provider,
   g_autoptr(GTask) task = NULL;
   AccountData *data = g_new0 (AccountData, 1);
 
-  data->dialog = goa_provider_dialog_new (provider, client, parent);
+  data->dialog = g_object_ref (goa_provider_dialog_new (provider, client, parent));
   data->client = g_object_ref (client);
   data->cancellable = g_cancellable_new ();
 
@@ -792,7 +793,7 @@ refresh_account (GoaProvider         *provider,
   g_autoptr(GTask) task = NULL;
   AccountData *data = g_new0 (AccountData, 1);
 
-  data->dialog = goa_provider_dialog_new (provider, client, parent);
+  data->dialog = g_object_ref (goa_provider_dialog_new (provider, client, parent));
   data->client = g_object_ref (client);
   data->object = g_object_ref (object);
   data->cancellable = g_cancellable_new ();

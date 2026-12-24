@@ -1054,6 +1054,13 @@ goa_matrix_loopback_wait (GoaMatrixLoopback  *self,
   return code;
 }
 
+static gboolean
+quit_loop (gpointer user_data)
+{
+  g_main_loop_quit (user_data);
+  return G_SOURCE_REMOVE;
+}
+
 void
 goa_matrix_loopback_free (GoaMatrixLoopback *self)
 {
@@ -1062,8 +1069,13 @@ goa_matrix_loopback_free (GoaMatrixLoopback *self)
 
   if (self->thread != NULL)
     {
-      g_main_loop_quit (self->loop);
-      g_main_context_wakeup (self->context);
+      g_autoptr(GSource) source = g_idle_source_new ();
+
+      /* From inside the loop: g_main_loop_run() forgets a quit that came
+       * before it, and the thread may not have got that far.
+       */
+      g_source_set_callback (source, quit_loop, self->loop, NULL);
+      g_source_attach (source, self->context);
       g_thread_join (self->thread);
     }
 
