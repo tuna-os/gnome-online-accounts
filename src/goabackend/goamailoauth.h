@@ -27,7 +27,9 @@
 
 G_BEGIN_DECLS
 
-#define GOA_MAIL_OAUTH_SCOPE "urn:ietf:params:oauth:scope:mail"
+#define GOA_MAIL_OAUTH_SCOPE           "urn:ietf:params:oauth:scope:mail"
+#define GOA_MAIL_OAUTH_SCOPE_CALENDARS "urn:ietf:params:oauth:scope:calendars"
+#define GOA_MAIL_OAUTH_SCOPE_CONTACTS  "urn:ietf:params:oauth:scope:contacts"
 
 typedef struct
 {
@@ -36,7 +38,7 @@ typedef struct
   char *token_endpoint;
   char *registration_endpoint;
   char *revocation_endpoint;     /* nullable */
-  char *scope;                   /* what to register and ask for */
+  char **scopes_supported;
   char **protected_resources;    /* nullable: NULL when the metadata has none */
 } GoaMailOAuthServer;
 
@@ -51,11 +53,17 @@ GoaMailOAuthServer *goa_mail_oauth_discover        (const char               *is
                                                     GCancellable             *cancellable,
                                                     GError                  **error);
 
-/* Which hosts may see an access token (sections 5.2 and 7.1 of the draft). */
+/* Which hosts and URLs may see an access token (sections 5.2 and 7.1 of the
+ * draft).
+ */
 char               *goa_mail_oauth_host_from_input (const char               *input,
+                                                    GError                  **error);
+char               *goa_mail_oauth_dav_uri_from_input (const char            *issuer,
+                                                    const char               *input,
                                                     GError                  **error);
 char              **goa_mail_oauth_server_dup_resources (const GoaMailOAuthServer *server,
                                                     const char * const       *mail_hosts,
+                                                    const char * const       *dav_uris,
                                                     GError                  **error);
 
 /* For an endpoint that comes from the caller's own storage. */
@@ -69,10 +77,13 @@ typedef struct _GoaMailOAuthSignIn GoaMailOAuthSignIn;
 
 GoaMailOAuthSignIn *goa_mail_oauth_sign_in_new     (const GoaMailOAuthServer *server,
                                                     const char * const       *mail_hosts,
+                                                    const char               *caldav_uri,
+                                                    const char               *carddav_uri,
                                                     const char               *login_hint,
                                                     GCancellable             *cancellable,
                                                     GError                  **error);
 const char         *goa_mail_oauth_sign_in_get_client_id (GoaMailOAuthSignIn *sign_in);
+const char         *goa_mail_oauth_sign_in_get_scope (GoaMailOAuthSignIn    *sign_in);
 const char         *goa_mail_oauth_sign_in_get_authorization_uri (GoaMailOAuthSignIn *sign_in);
 GoaMatrixTokens    *goa_mail_oauth_sign_in_finish  (GoaMailOAuthSignIn       *sign_in,
                                                     guint                     timeout_seconds,

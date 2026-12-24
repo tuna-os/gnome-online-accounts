@@ -9,10 +9,12 @@
  * A mail account on a server that implements the OAuth profile for open
  * public clients (draft-ietf-mailmaint-oauth-public). The protocol is in
  * goamailoauth.c; this is the account: the dialog, the tokens in the
- * keyring, and org.gnome.OnlineAccounts.Mail and .OAuth2Based.
+ * keyring, and org.gnome.OnlineAccounts.Mail, .Calendar, .Contacts and
+ * .OAuth2Based.
  *
- * - The person types the address, the issuer and the mail hosts. The profile
- *   has no way to ask who signed in, so the address is not verified.
+ * - The person types the address, the issuer and the mail hosts, and the
+ *   CalDAV and CardDAV addresses if there are any. The profile has no way to
+ *   ask who signed in, so the address is not verified.
  * - Tokens are only in the keyring. The account's key file has the endpoints
  *   they may be sent to, and those are checked again before each use.
  * - GetAccessToken refreshes; removing the account revokes. A refresh that
@@ -26,6 +28,7 @@
 #include <glib/gi18n-lib.h>
 
 #include "goamailoauth.h"
+#include "goaobjectskeletonutils.h"
 #include "goaprovider.h"
 #include "goaproviderdialog.h"
 #include "goautils.h"
@@ -79,7 +82,9 @@ get_provider_group (GoaProvider *provider)
 static GoaProviderFeatures
 get_provider_features (GoaProvider *provider)
 {
-  return GOA_PROVIDER_FEATURE_MAIL;
+  return GOA_PROVIDER_FEATURE_MAIL |
+         GOA_PROVIDER_FEATURE_CALENDAR |
+         GOA_PROVIDER_FEATURE_CONTACTS;
 }
 
 static GIcon *
@@ -511,6 +516,30 @@ on_handle_get_access_token (GoaOAuth2Based        *interface,
 
 /* ---------------------------------------------------------------------------------------------------- */
 
+/* The address to export for @feature, or NULL when it is off. An account
+ * without an address has none, whatever its switch says. The key file is
+ * checked again, because consumers send the access token there.
+ */
+static char *
+dup_enabled_dav_uri (GKeyFile            *goa_conf,
+                     GKeyFile            *key_file,
+                     const char          *group,
+                     GoaProviderFeatures  feature,
+                     const char          *enabled_key,
+                     const char          *uri_key)
+{
+  g_autofree char *issuer = NULL;
+  g_autofree char *stored = NULL;
+
+  if (!goa_util_provider_feature_is_enabled (goa_conf, GOA_MAIL_OAUTH_NAME, feature)
+      || !g_key_file_get_boolean (key_file, group, enabled_key, NULL))
+    return NULL;
+
+  issuer = g_key_file_get_string (key_file, group, "Issuer", NULL);
+  stored = g_key_file_get_string (key_file, group, uri_key, NULL);
+  return goa_mail_oauth_dav_uri_from_input (issuer, stored, NULL);
+}
+
 static gboolean
 build_object (GoaProvider         *provider,
               GoaObjectSkeleton   *object,
@@ -525,6 +554,8 @@ build_object (GoaProvider         *provider,
   g_autoptr(GoaMail) mail = NULL;
   g_autoptr(GKeyFile) goa_conf = NULL;
   g_autofree char *client_id = NULL;
+  g_autofree char *caldav_uri = NULL;
+  g_autofree char *carddav_uri = NULL;
   gboolean mail_enabled;
 
   if (!GOA_PROVIDER_CLASS (goa_mail_oauth_provider_parent_class)->build_object (provider, object, key_file, group,
@@ -587,12 +618,28 @@ build_object (GoaProvider         *provider,
   else if (!mail_enabled && mail != NULL)
     goa_object_skeleton_set_mail (object, NULL);
 
+  /* org.gnome.OnlineAccounts.Calendar and .Contacts */
+  caldav_uri = dup_enabled_dav_uri (goa_conf, key_file, group, GOA_PROVIDER_FEATURE_CALENDAR,
+                                    "CalendarEnabled", "CalDavUri");
+  goa_object_skeleton_attach_calendar (object, caldav_uri, caldav_uri != NULL, FALSE);
+  carddav_uri = dup_enabled_dav_uri (goa_conf, key_file, group, GOA_PROVIDER_FEATURE_CONTACTS,
+                                     "ContactsEnabled", "CardDavUri");
+  goa_object_skeleton_attach_contacts (object, carddav_uri, carddav_uri != NULL, FALSE);
+
   if (just_added)
     {
       goa_account_set_mail_disabled (account, !mail_enabled);
+      goa_account_set_calendar_disabled (account, caldav_uri == NULL);
+      goa_account_set_contacts_disabled (account, carddav_uri == NULL);
       g_signal_connect (account, "notify::mail-disabled",
                         G_CALLBACK (goa_util_account_notify_property_cb),
                         (gpointer) "MailEnabled");
+      g_signal_connect (account, "notify::calendar-disabled",
+                        G_CALLBACK (goa_util_account_notify_property_cb),
+                        (gpointer) "CalendarEnabled");
+      g_signal_connect (account, "notify::contacts-disabled",
+                        G_CALLBACK (goa_util_account_notify_property_cb),
+                        (gpointer) "ContactsEnabled");
     }
 
   return TRUE;
@@ -607,11 +654,14 @@ typedef struct
   char *issuer;
   char *imap_host;
   char *smtp_host;
+  char *caldav_uri;         /* NULL for no calendar */
+  char *carddav_uri;        /* NULL for no contacts */
 
   /* results */
   GoaMailOAuthServer *server;
   GoaMatrixTokens *tokens;
   char *client_id;
+  char *scope;
 } SignIn;
 
 static void
@@ -623,9 +673,12 @@ sign_in_free (gpointer data)
   g_free (self->issuer);
   g_free (self->imap_host);
   g_free (self->smtp_host);
+  g_free (self->caldav_uri);
+  g_free (self->carddav_uri);
   goa_mail_oauth_server_free (self->server);
   goa_matrix_tokens_free (self->tokens);
   g_free (self->client_id);
+  g_free (self->scope);
   g_free (self);
 }
 
@@ -653,10 +706,12 @@ sign_in_thread (GTask        *task,
   if (data->server == NULL)
     goto fail;
 
-  /* This refuses hosts that do not belong to the server, before anything
-   * is registered or shown.
+  /* This refuses hosts and addresses that do not belong to the server, and
+   * a server without the scopes for them, before anything is registered or
+   * shown.
    */
-  flow = goa_mail_oauth_sign_in_new (data->server, hosts, data->address, cancellable, &error);
+  flow = goa_mail_oauth_sign_in_new (data->server, hosts, data->caldav_uri, data->carddav_uri,
+                                     data->address, cancellable, &error);
   if (flow == NULL)
     goto fail;
 
@@ -668,6 +723,7 @@ sign_in_thread (GTask        *task,
     goto fail;
 
   data->client_id = g_strdup (goa_mail_oauth_sign_in_get_client_id (flow));
+  data->scope = g_strdup (goa_mail_oauth_sign_in_get_scope (flow));
   g_task_return_boolean (task, TRUE);
   return;
 
@@ -688,6 +744,8 @@ typedef struct
   GtkWidget *issuer;
   GtkWidget *imap_host;
   GtkWidget *smtp_host;
+  GtkWidget *caldav_uri;
+  GtkWidget *carddav_uri;
 } AccountData;
 
 static void
@@ -708,6 +766,23 @@ dup_entry_text (GtkWidget *entry)
   return g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (entry))));
 }
 
+/* FALSE when there is text and it is not an address to use. No text is no
+ * address.
+ */
+static gboolean
+read_dav_entry (GtkWidget   *entry,
+                const char  *issuer,
+                char       **out_uri)
+{
+  g_autofree char *text = dup_entry_text (entry);
+
+  if (*text == '\0')
+    return TRUE;
+
+  *out_uri = goa_mail_oauth_dav_uri_from_input (issuer, text, NULL);
+  return *out_uri != NULL;
+}
+
 /* What the person typed, or NULL when it cannot be right. */
 static SignIn *
 sign_in_new_from_entries (AccountData *data)
@@ -716,11 +791,15 @@ sign_in_new_from_entries (AccountData *data)
   g_autofree char *issuer = dup_entry_text (data->issuer);
   g_autofree char *imap_host = goa_mail_oauth_host_from_input (gtk_editable_get_text (GTK_EDITABLE (data->imap_host)), NULL);
   g_autofree char *smtp_host = goa_mail_oauth_host_from_input (gtk_editable_get_text (GTK_EDITABLE (data->smtp_host)), NULL);
+  g_autofree char *caldav_uri = NULL;
+  g_autofree char *carddav_uri = NULL;
   SignIn *sign_in;
 
   if (!goa_utils_parse_email_address (address, NULL, NULL)
       || !goa_mail_oauth_endpoint_is_safe (issuer, issuer)
-      || imap_host == NULL || smtp_host == NULL)
+      || imap_host == NULL || smtp_host == NULL
+      || !read_dav_entry (data->caldav_uri, issuer, &caldav_uri)
+      || !read_dav_entry (data->carddav_uri, issuer, &carddav_uri))
     return NULL;
 
   sign_in = g_new0 (SignIn, 1);
@@ -728,6 +807,8 @@ sign_in_new_from_entries (AccountData *data)
   sign_in->issuer = g_steal_pointer (&issuer);
   sign_in->imap_host = g_steal_pointer (&imap_host);
   sign_in->smtp_host = g_steal_pointer (&smtp_host);
+  sign_in->caldav_uri = g_steal_pointer (&caldav_uri);
+  sign_in->carddav_uri = g_steal_pointer (&carddav_uri);
   return sign_in;
 }
 
@@ -770,17 +851,27 @@ create_account_details_ui (AccountData *data)
   data->imap_host = goa_provider_dialog_add_entry (dialog, group, _("_IMAP Server"));
   data->smtp_host = goa_provider_dialog_add_entry (dialog, group, _("S_MTP Server"));
 
+  group = goa_provider_dialog_add_group (dialog, NULL);
+  data->caldav_uri = goa_provider_dialog_add_entry (dialog, group, _("Calendar (CalDAV)"));
+  data->carddav_uri = goa_provider_dialog_add_entry (dialog, group, _("Contacts (CardDAV)"));
+  goa_provider_dialog_add_description (dialog, data->carddav_uri,
+                                       _("Optional addresses, for example https://dav.example.org"));
+
   if (data->object != NULL)
     {
       /* The same account, so none of this can change. */
       g_autofree char *issuer = goa_util_lookup_keyfile_string (data->object, "Issuer");
       g_autofree char *imap_host = goa_util_lookup_keyfile_string (data->object, "ImapHost");
       g_autofree char *smtp_host = goa_util_lookup_keyfile_string (data->object, "SmtpHost");
+      g_autofree char *caldav_uri = goa_util_lookup_keyfile_string (data->object, "CalDavUri");
+      g_autofree char *carddav_uri = goa_util_lookup_keyfile_string (data->object, "CardDavUri");
 
       fill_entry (data->address, goa_account_get_identity (goa_object_peek_account (data->object)));
       fill_entry (data->issuer, issuer);
       fill_entry (data->imap_host, imap_host);
       fill_entry (data->smtp_host, smtp_host);
+      fill_entry (data->caldav_uri, caldav_uri);
+      fill_entry (data->carddav_uri, carddav_uri);
       on_entry_changed (NULL, data);
       return;
     }
@@ -789,6 +880,8 @@ create_account_details_ui (AccountData *data)
   g_signal_connect (data->issuer, "changed", G_CALLBACK (on_entry_changed), data);
   g_signal_connect (data->imap_host, "changed", G_CALLBACK (on_entry_changed), data);
   g_signal_connect (data->smtp_host, "changed", G_CALLBACK (on_entry_changed), data);
+  g_signal_connect (data->caldav_uri, "changed", G_CALLBACK (on_entry_changed), data);
+  g_signal_connect (data->carddav_uri, "changed", G_CALLBACK (on_entry_changed), data);
 }
 
 static const char *
@@ -806,11 +899,17 @@ build_details (SignIn *sign_in)
   g_variant_builder_add (&details, "{ss}", "Issuer", sign_in->server->issuer);
   g_variant_builder_add (&details, "{ss}", "TokenEndpoint", sign_in->server->token_endpoint);
   g_variant_builder_add (&details, "{ss}", "RevocationEndpoint", revocation_endpoint_or_empty (sign_in->server));
-  g_variant_builder_add (&details, "{ss}", "Scope", sign_in->server->scope);
+  g_variant_builder_add (&details, "{ss}", "Scope", sign_in->scope);
   g_variant_builder_add (&details, "{ss}", "ClientId", sign_in->client_id);
   g_variant_builder_add (&details, "{ss}", "ImapHost", sign_in->imap_host);
   g_variant_builder_add (&details, "{ss}", "SmtpHost", sign_in->smtp_host);
   g_variant_builder_add (&details, "{ss}", "MailEnabled", "true");
+  if (sign_in->caldav_uri != NULL)
+    g_variant_builder_add (&details, "{ss}", "CalDavUri", sign_in->caldav_uri);
+  g_variant_builder_add (&details, "{ss}", "CalendarEnabled", sign_in->caldav_uri != NULL ? "true" : "false");
+  if (sign_in->carddav_uri != NULL)
+    g_variant_builder_add (&details, "{ss}", "CardDavUri", sign_in->carddav_uri);
+  g_variant_builder_add (&details, "{ss}", "ContactsEnabled", sign_in->carddav_uri != NULL ? "true" : "false");
   return g_variant_builder_end (&details);
 }
 
@@ -932,8 +1031,8 @@ add_account (GoaProvider         *provider,
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
-/* Re-authentication: the same address, issuer and hosts, with a new client
- * registration and new tokens.
+/* Re-authentication: the same address, issuer, hosts, and CalDAV and CardDAV
+ * addresses, with a new client registration and new tokens.
  */
 
 static void
@@ -984,7 +1083,7 @@ refresh_account_sign_in_cb (GObject      *source,
 
   goa_utils_keyfile_set_string (account, "TokenEndpoint", sign_in->server->token_endpoint);
   goa_utils_keyfile_set_string (account, "RevocationEndpoint", revocation_endpoint_or_empty (sign_in->server));
-  goa_utils_keyfile_set_string (account, "Scope", sign_in->server->scope);
+  goa_utils_keyfile_set_string (account, "Scope", sign_in->scope);
   goa_utils_keyfile_set_string (account, "ClientId", sign_in->client_id);
 
   goa_account_call_ensure_credentials (account, data->cancellable,

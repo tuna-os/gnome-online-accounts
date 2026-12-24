@@ -52,6 +52,7 @@ typedef struct
   /* state */
   char         *code_challenge;
   char         *redirect_uri;
+  char         *registered_scope;
   char         *query_scope;
   char         *query_prompt;
   char         *query_login_hint;
@@ -139,6 +140,8 @@ handle_register (Fake              *fake,
                    ==, "application/json");
   g_assert_cmpstr (json_object_get_string_member (request, "token_endpoint_auth_method"), ==, "none");
   g_assert_true (g_str_has_prefix (json_object_get_string_member (request, "scope"), GOA_MAIL_OAUTH_SCOPE));
+  g_free (fake->registered_scope);
+  fake->registered_scope = g_strdup (json_object_get_string_member (request, "scope"));
   g_assert_false (json_object_has_member (request, "client_secret"));
   g_assert_nonnull (json_object_get_string_member (request, "client_name"));
 
@@ -447,6 +450,7 @@ fake_free (Fake *fake)
   g_free (fake->issuer);
   g_free (fake->code_challenge);
   g_free (fake->redirect_uri);
+  g_free (fake->registered_scope);
   g_free (fake->query_scope);
   g_free (fake->query_prompt);
   g_free (fake->query_login_hint);
@@ -485,19 +489,23 @@ discover (Fake *fake)
 }
 
 static GoaMatrixTokens *
-sign_in_with_hosts (Fake               *fake,
-                    const char * const *hosts,
-                    GError            **error)
+sign_in_with (Fake               *fake,
+              const char * const *hosts,
+              const char         *caldav_uri,
+              const char         *carddav_uri,
+              GError            **error)
 {
   g_autoptr(GoaMailOAuthServer) server = discover (fake);
-  g_autoptr(GoaMailOAuthSignIn) flow = goa_mail_oauth_sign_in_new (server, hosts, "alice@example.org",
-                                                                     NULL, error);
+  g_autoptr(GoaMailOAuthSignIn) flow = goa_mail_oauth_sign_in_new (server, hosts, caldav_uri, carddav_uri,
+                                                                     "alice@example.org", NULL, error);
   g_autofree char *page = NULL;
   gboolean good = !fake->deny && fake->iss_mode == ISS_RIGHT;
 
   if (flow == NULL)
     return NULL;
   g_assert_cmpstr (goa_mail_oauth_sign_in_get_client_id (flow), ==, CLIENT_ID);
+  /* What the account stores is what the server heard. */
+  g_assert_cmpstr (goa_mail_oauth_sign_in_get_scope (flow), ==, fake->registered_scope);
 
   if (fake->forge_first)
     {
@@ -513,8 +521,17 @@ sign_in_with_hosts (Fake               *fake,
 
   page = browse (goa_mail_oauth_sign_in_get_authorization_uri (flow));
   g_assert_nonnull (strstr (page, good ? "You are signed in" : "Sign-in did not finish"));
+  g_assert_cmpstr (fake->query_scope, ==, fake->registered_scope);
 
   return goa_mail_oauth_sign_in_finish (flow, 10, NULL, error);
+}
+
+static GoaMatrixTokens *
+sign_in_with_hosts (Fake               *fake,
+                    const char * const *hosts,
+                    GError            **error)
+{
+  return sign_in_with (fake, hosts, NULL, NULL, error);
 }
 
 static GoaMatrixTokens *
@@ -904,7 +921,7 @@ test_resources (void)
       server = goa_mail_oauth_server_new_from_metadata (cases[i].issuer, metadata, &error);
       g_assert_no_error (error);
 
-      resources = goa_mail_oauth_server_dup_resources (server, hosts, &error);
+      resources = goa_mail_oauth_server_dup_resources (server, hosts, NULL, &error);
       if (cases[i].resources == NULL)
         {
           g_assert_null (resources);
@@ -950,14 +967,306 @@ test_foreign_host_registers_nothing (void)
   g_autoptr(GoaMailOAuthServer) server = discover (fake);
   g_autoptr(GError) error = NULL;
 
-  g_assert_null (goa_mail_oauth_sign_in_new (server, hosts, NULL, NULL, &error));
+  g_assert_null (goa_mail_oauth_sign_in_new (server, hosts, NULL, NULL, NULL, NULL, &error));
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
   g_assert_nonnull (strstr (error->message, "smtp.example.org"));
   g_clear_error (&error);
 
-  g_assert_null (goa_mail_oauth_sign_in_new (server, none, NULL, NULL, &error));
+  g_assert_null (goa_mail_oauth_sign_in_new (server, none, NULL, NULL, NULL, NULL, &error));
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
   g_assert_cmpuint (fake->registrations, ==, 0);
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
+/* Calendar and contacts */
+
+#define CALENDARS GOA_MAIL_OAUTH_SCOPE_CALENDARS
+#define CONTACTS  GOA_MAIL_OAUTH_SCOPE_CONTACTS
+#define ALL_SCOPES "[\"" GOA_MAIL_OAUTH_SCOPE "\",\"" CALENDARS "\",\"" CONTACTS "\"]"
+
+static void
+test_dav_uri_from_input (void)
+{
+  const char *https = "https://auth.example.org";
+  const char *loopback = "http://127.0.0.1:8080";
+  const struct { const char *issuer; const char *input; const char *uri; } cases[] = {
+    { https, "https://dav.example.org", "https://dav.example.org" },
+    { https, " https://DAV.Example.org/Alice/ ", "https://dav.example.org/Alice/" },
+    { https, "https://dav.example.org:443/a", "https://dav.example.org/a" },
+    { https, "https://dav.example.org:8443/a", "https://dav.example.org:8443/a" },
+    { https, "https://dav.example.org/a?b=c#d", "https://dav.example.org/a" },
+    { https, "https://dav.b\303\274cher.org/", "https://dav.xn--bcher-kva.org/" },
+    { https, "https://dav.example.org/alice%40example.org/", "https://dav.example.org/alice%40example.org/" },
+    { https, "https://[2001:DB8::1]/a", "https://[2001:db8::1]/a" },
+    { loopback, "http://127.0.0.1:9090/a", "http://127.0.0.1:9090/a" },
+    { loopback, "https://dav.example.org/", "https://dav.example.org/" },
+    { https, NULL, NULL },
+    { https, "", NULL },
+    { https, "dav.example.org", NULL },
+    { https, "/dav", NULL },
+    { https, "https://", NULL },
+    { https, "https:///dav", NULL },
+    { https, "ftp://dav.example.org/", NULL },
+    { https, "http://dav.example.org/", NULL },
+    { https, "http://127.0.0.1:9090/a", NULL },
+    { loopback, "http://dav.example.org/", NULL },
+    { NULL, "https://dav.example.org/", NULL },
+    { https, "https://alice@dav.example.org/", NULL },
+    { https, "https://alice:pw@dav.example.org/", NULL },
+    { https, "https://@dav.example.org/", NULL },
+    { https, "https://api.example.com@attacker.net/", NULL },
+    { https, "https://dav.example.org\\@attacker.net/", NULL },
+    { https, "https://dav.example.org/%zz", NULL },
+    /* What is matched is what is stored. Where servers may read the path in
+     * two ways, there is no address.
+     */
+    { https, "https://dav.example.org/dav/../admin", "https://dav.example.org/admin" },
+    { https, "https://dav.example.org/./dav", "https://dav.example.org/dav" },
+    { https, "https://dav.example.org/dav/%2e%2E/admin", "https://dav.example.org/admin" },
+    { https, "https://dav.example.org/dav/..%2fadmin", NULL },
+    { https, "https://dav.example.org/dav/..\\admin", NULL },
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      g_autoptr(GError) error = NULL;
+      g_autofree char *uri = goa_mail_oauth_dav_uri_from_input (cases[i].issuer, cases[i].input, &error);
+
+      g_test_message ("%s: %s", cases[i].issuer, cases[i].input);
+      g_assert_cmpstr (uri, ==, cases[i].uri);
+      if (uri == NULL)
+        g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+      else
+        g_assert_no_error (error);
+    }
+}
+
+static void
+test_dav_resources (void)
+{
+  const char *issuer = "https://auth.example.com";
+  const struct {
+    const char *issuer;
+    const char *protected_resources;    /* NULL when absent */
+    const char *uri;
+    const char *resource;               /* NULL when refused */
+  } cases[] = {
+    /* Listed: the entry itself is the value. */
+    { issuer, "[\"https://caldav.example.net\",\"https://carddav.example.net\"]",
+      "https://caldav.example.net/.well-known/caldav", "https://caldav.example.net" },
+    { issuer, "[\"https://API.B\303\274cher.org/\"]", "https://api.xn--bcher-kva.org/dav",
+      "https://API.B\303\274cher.org/" },
+    { issuer, "[\"https://api.example.com/\"]", "https://api.example.com", "https://api.example.com/" },
+    { issuer, "[\"https://api.example.com:443\"]", "https://api.example.com/a", "https://api.example.com:443" },
+    { issuer, "[\"https://api.example.com\"]", "https://api.example.com:443/a", "https://api.example.com" },
+    { issuer, "[\"https://api.example.com:8443\"]", "https://api.example.com:8443/a",
+      "https://api.example.com:8443" },
+    /* The draft's counterexamples. */
+    { issuer, "[\"https://api.example.com\"]", "https://api.example.com.attacker.net/", NULL },
+    { issuer, "[\"https://api.example.com\"]", "https://api.example.com:8443/", NULL },
+    { issuer, "[\"https://api.example.com\"]", "https://api.example.com@attacker.net/", NULL },
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/davenport", NULL },
+    /* Paths, at a segment boundary. */
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/dav", "https://example.com/dav" },
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/dav/", "https://example.com/dav" },
+    { issuer, "[\"https://example.com/dav/\"]", "https://example.com/dav", "https://example.com/dav/" },
+    { issuer, "[\"https://example.com/dav/\"]", "https://example.com/dav/alice", "https://example.com/dav/" },
+    { issuer, "[\"https://example.com/dav/\"]", "https://example.com/davenport", NULL },
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/DAV", NULL },
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/", NULL },
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/dav%2Falice", NULL },
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/dav/../admin", NULL },
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/dav/..%2fadmin", NULL },
+    { issuer, "[\"https://example.com/d%61v\"]", "https://example.com/dav", "https://example.com/d%61v" },
+    { issuer, "[\"https://example.com/dav\"]", "https://example.com/dav?x=/#y", "https://example.com/dav" },
+    /* The longest path, in any order. */
+    { issuer, "[\"https://example.com\",\"https://example.com/dav/alice\",\"https://example.com/dav/\"]",
+      "https://example.com/dav/alice/work", "https://example.com/dav/alice" },
+    { issuer, "[\"https://example.com/dav/alice\",\"https://example.com/dav/\",\"https://example.com\"]",
+      "https://example.com/dav/bob", "https://example.com/dav/" },
+    /* Not an entry for this, also when the domain is the issuer's. */
+    { issuer, "[\"http://example.com/dav\"]", "https://example.com/dav", NULL },
+    { issuer, "[\"https://example.com/dav\"]", "http://example.com/dav", NULL },
+    { issuer, "[\"example.com\",7,null,\"https://\",\"https://u@example.com\",\"https://example.com?x\","
+              "\"https://example.com#x\"]", "https://example.com/dav", NULL },
+    { issuer, "[]", "https://example.com/dav", NULL },
+    { issuer, "null", "https://example.com/dav", NULL },
+    { "http://127.0.0.1:8080", "[\"http://127.0.0.1:9090\"]", "http://127.0.0.1:9090/dav",
+      "http://127.0.0.1:9090" },
+    { "http://127.0.0.1:8080", "[\"https://127.0.0.1:9090\"]", "http://127.0.0.1:9090/dav", NULL },
+    /* No list: the URL, in the same registrable domain. */
+    { issuer, NULL, "https://dav.example.com/alice/?x#y", "https://dav.example.com/alice/" },
+    { issuer, NULL, "https://DAV.example.com:8443/a", "https://dav.example.com:8443/a" },
+    { issuer, NULL, "https://dav.example.net/alice/", NULL },
+    { issuer, NULL, "https://api.example.com.attacker.net/", NULL },
+    { issuer, NULL, "http://dav.example.com/", NULL },
+    { issuer, NULL, "http://127.0.0.1/", NULL },
+    { "https://alice.github.io", NULL, "https://mallory.github.io/", NULL },
+    { "https://192.0.2.1", NULL, "https://192.0.2.1:8443/", "https://192.0.2.1:8443/" },
+    { "https://192.0.2.1", NULL, "https://192.0.2.2/", NULL },
+    { "http://127.0.0.1:8080", NULL, "http://127.0.0.1:9090/", "http://127.0.0.1:9090/" },
+    { "http://127.0.0.1:8080", NULL, "http://localhost:9090/", NULL },
+  };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      Fake fake = { 0 };
+      const char *uris[] = { cases[i].uri, NULL };
+      g_autoptr(GUri) parsed_issuer = g_uri_parse (cases[i].issuer, G_URI_FLAGS_NONE, NULL);
+      const char *hosts[] = { "imap.example.com", NULL };
+      g_autoptr(JsonObject) metadata = NULL;
+      g_autoptr(GoaMailOAuthServer) server = NULL;
+      g_auto(GStrv) resources = NULL;
+      g_autoptr(GError) error = NULL;
+
+      g_test_message ("%s %s: %s", cases[i].issuer, cases[i].protected_resources, cases[i].uri);
+      metadata = build_metadata (&fake, cases[i].issuer, cases[i].issuer);
+      if (cases[i].protected_resources != NULL)
+        {
+          /* The mail host is always a good one. */
+          g_autofree char *json = NULL;
+
+          if (g_str_equal (cases[i].protected_resources, "null"))
+            json = g_strdup ("[\"imap.example.com\",null]");
+          else if (g_str_equal (cases[i].protected_resources, "[]"))
+            json = g_strdup ("[\"imap.example.com\"]");
+          else
+            json = g_strdup_printf ("[\"imap.example.com\",%s", cases[i].protected_resources + 1);
+          json_object_set_member (metadata, "protected_resources", json_from_string (json, NULL));
+        }
+      else
+        hosts[0] = g_uri_get_host (parsed_issuer);
+      server = goa_mail_oauth_server_new_from_metadata (cases[i].issuer, metadata, &error);
+      g_assert_no_error (error);
+
+      resources = goa_mail_oauth_server_dup_resources (server, hosts, uris, &error);
+      if (cases[i].resource == NULL)
+        {
+          g_assert_null (resources);
+          g_assert_nonnull (error);
+          continue;
+        }
+      g_assert_no_error (error);
+      g_assert_cmpuint (g_strv_length (resources), ==, 2);
+      g_assert_cmpstr (resources[1], ==, cases[i].resource);
+    }
+}
+
+static void
+test_dav_is_asked_for (void)
+{
+  const struct {
+    const char *scopes_supported;
+    const char *caldav, *carddav;
+    const char *scope;
+    const char *resources;
+  } cases[] = {
+    /* Only what the account will use, however much the server has. */
+    { ALL_SCOPES, NULL, NULL, GOA_MAIL_OAUTH_SCOPE, "127.0.0.1" },
+    { ALL_SCOPES, "https://127.0.0.1/cal?x#y", NULL, GOA_MAIL_OAUTH_SCOPE " " CALENDARS,
+      "127.0.0.1 https://127.0.0.1/cal" },
+    { ALL_SCOPES, NULL, "https://127.0.0.1/card", GOA_MAIL_OAUTH_SCOPE " " CONTACTS,
+      "127.0.0.1 https://127.0.0.1/card" },
+    { ALL_SCOPES, "https://127.0.0.1/cal", "https://127.0.0.1/card",
+      GOA_MAIL_OAUTH_SCOPE " " CALENDARS " " CONTACTS,
+      "127.0.0.1 https://127.0.0.1/cal https://127.0.0.1/card" },
+    /* Each distinct value once. */
+    { ALL_SCOPES, "https://127.0.0.1/dav", "https://127.0.0.1:443/dav",
+      GOA_MAIL_OAUTH_SCOPE " " CALENDARS " " CONTACTS, "127.0.0.1 https://127.0.0.1/dav" },
+    { "[\"offline_access\",\"" CALENDARS "\",\"" GOA_MAIL_OAUTH_SCOPE "\"]", "https://127.0.0.1/cal", NULL,
+      GOA_MAIL_OAUTH_SCOPE " " CALENDARS " offline_access", "127.0.0.1 https://127.0.0.1/cal" },
+  };
+  const char *hosts[] = { "127.0.0.1", NULL };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      g_autoptr(Fake) fake = fake_new ("");
+      g_autoptr(GoaMatrixTokens) tokens = NULL;
+      g_autoptr(GError) error = NULL;
+
+      fake->override_member = "scopes_supported";
+      fake->override_json = cases[i].scopes_supported;
+      fake->granted_scope = cases[i].scope;
+      tokens = sign_in_with (fake, hosts, cases[i].caldav, cases[i].carddav, &error);
+      g_assert_no_error (error);
+      g_assert_nonnull (tokens);
+      g_assert_cmpstr (fake->registered_scope, ==, cases[i].scope);
+      g_assert_cmpstr (fake->query_scope, ==, cases[i].scope);
+      g_assert_cmpstr (fake->query_resources, ==, cases[i].resources);
+    }
+}
+
+/* Refused before the server or the browser hears of it. */
+static void
+test_dav_refused_registers_nothing (void)
+{
+  const struct {
+    const char *scopes_supported;
+    const char *caldav, *carddav;
+    int code;
+    const char *message;
+  } cases[] = {
+    { "[\"" GOA_MAIL_OAUTH_SCOPE "\",\"" CONTACTS "\"]", "https://127.0.0.1/", NULL,
+      G_IO_ERROR_NOT_SUPPORTED, CALENDARS },
+    { "[\"" GOA_MAIL_OAUTH_SCOPE "\",\"" CALENDARS "\"]", "https://127.0.0.1/", "https://127.0.0.1/",
+      G_IO_ERROR_NOT_SUPPORTED, CONTACTS },
+    { ALL_SCOPES, "https://dav.example.org/", NULL, G_IO_ERROR_PERMISSION_DENIED, "dav.example.org" },
+    { ALL_SCOPES, "https://127.0.0.1/", "https://dav.example.org/", G_IO_ERROR_PERMISSION_DENIED,
+      "dav.example.org" },
+    { ALL_SCOPES, "http://dav.example.org/", NULL, G_IO_ERROR_INVALID_ARGUMENT, "dav.example.org" },
+    { ALL_SCOPES, NULL, "", G_IO_ERROR_INVALID_ARGUMENT, "" },
+  };
+  const char *hosts[] = { "127.0.0.1", NULL };
+
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      g_autoptr(Fake) fake = fake_new ("");
+      g_autoptr(GoaMailOAuthServer) server = NULL;
+      g_autoptr(GError) error = NULL;
+
+      fake->override_member = "scopes_supported";
+      fake->override_json = cases[i].scopes_supported;
+      server = discover (fake);
+      g_assert_null (goa_mail_oauth_sign_in_new (server, hosts, cases[i].caldav, cases[i].carddav,
+                                                 NULL, NULL, &error));
+      g_assert_error (error, G_IO_ERROR, cases[i].code);
+      g_assert_nonnull (strstr (error->message, cases[i].message));
+      g_assert_cmpuint (fake->registrations, ==, 0);
+    }
+}
+
+static void
+test_dav_scope_not_granted (void)
+{
+  const struct { const char *granted; const char *message; } cases[] = {
+    { CALENDARS " " CONTACTS, "mail" },
+    { GOA_MAIL_OAUTH_SCOPE " " CONTACTS, "calendars" },
+    { GOA_MAIL_OAUTH_SCOPE " " CALENDARS, "contacts" },
+    { GOA_MAIL_OAUTH_SCOPE " " CALENDARS " " CONTACTS, NULL },
+    { NULL, NULL },     /* unsaid means all of it */
+  };
+  const char *hosts[] = { "127.0.0.1", NULL };
+  g_autoptr(Fake) fake = fake_new ("");
+
+  fake->override_member = "scopes_supported";
+  fake->override_json = ALL_SCOPES;
+  for (gsize i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      g_autoptr(GoaMatrixTokens) tokens = NULL;
+      g_autoptr(GError) error = NULL;
+
+      fake->granted_scope = cases[i].granted;
+      tokens = sign_in_with (fake, hosts, "https://127.0.0.1/", "https://127.0.0.1/", &error);
+      if (cases[i].message == NULL)
+        {
+          g_assert_no_error (error);
+          g_assert_nonnull (tokens);
+          continue;
+        }
+      g_assert_null (tokens);
+      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+      g_assert_nonnull (strstr (error->message, cases[i].message));
+    }
 }
 
 /* What a provider asks before it uses an endpoint from its own storage. */
@@ -1119,6 +1428,11 @@ main (int   argc,
   g_test_add_func ("/mail-oauth/resources/values", test_resources);
   g_test_add_func ("/mail-oauth/resources/sent", test_resources_are_sent);
   g_test_add_func ("/mail-oauth/resources/foreign-host", test_foreign_host_registers_nothing);
+  g_test_add_func ("/mail-oauth/dav/uri-from-input", test_dav_uri_from_input);
+  g_test_add_func ("/mail-oauth/dav/resources", test_dav_resources);
+  g_test_add_func ("/mail-oauth/dav/asked-for", test_dav_is_asked_for);
+  g_test_add_func ("/mail-oauth/dav/refused", test_dav_refused_registers_nothing);
+  g_test_add_func ("/mail-oauth/dav/scope-not-granted", test_dav_scope_not_granted);
   g_test_add_func ("/mail-oauth/stored-endpoints", test_stored_endpoints);
   g_test_add_func ("/mail-oauth/redirects-are-not-followed", test_redirects_are_not_followed);
   g_test_add_func ("/mail-oauth/refresh/rotates", test_refresh_rotates);

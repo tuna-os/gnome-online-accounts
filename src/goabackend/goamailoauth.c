@@ -22,6 +22,7 @@ struct _GoaMailOAuthSignIn
   char              *issuer;
   char              *token_endpoint;
   char              *client_id;
+  char              *scope;             /* what was registered and asked for */
   char              *state;
   char              *code_verifier;
   char              *authorization_uri;
@@ -41,7 +42,7 @@ goa_mail_oauth_server_free (GoaMailOAuthServer *server)
   g_free (server->token_endpoint);
   g_free (server->registration_endpoint);
   g_free (server->revocation_endpoint);
-  g_free (server->scope);
+  g_strfreev (server->scopes_supported);
   g_strfreev (server->protected_resources);
   g_free (server);
 }
@@ -255,15 +256,16 @@ dup_safe_endpoint (JsonObject *metadata,
   return goa_matrix_endpoint_is_safe (uri, allow_loopback_http) ? g_strdup (uri) : NULL;
 }
 
-/* The strings of the protected_resources array, or NULL when the member is
- * absent. A member that is not an array lists nothing: it must not fall
- * back to the rule for servers without a list.
+/* The strings of the array @member, or NULL when the member is absent. A
+ * member that is not an array lists nothing: for protected_resources, it
+ * must not fall back to the rule for servers without a list.
  */
 static char **
-dup_protected_resources (JsonObject *metadata)
+dup_strings (JsonObject *metadata,
+             const char *member)
 {
-  JsonNode *node = json_object_get_member (metadata, "protected_resources");
-  g_autoptr(GStrvBuilder) resources = g_strv_builder_new ();
+  JsonNode *node = json_object_get_member (metadata, member);
+  g_autoptr(GStrvBuilder) strings = g_strv_builder_new ();
 
   if (node == NULL)
     return NULL;
@@ -277,11 +279,11 @@ dup_protected_resources (JsonObject *metadata)
           JsonNode *element = json_array_get_element (array, i);
 
           if (JSON_NODE_HOLDS_VALUE (element) && json_node_get_value_type (element) == G_TYPE_STRING)
-            g_strv_builder_add (resources, json_node_get_string (element));
+            g_strv_builder_add (strings, json_node_get_string (element));
         }
     }
 
-  return g_strv_builder_end (resources);
+  return g_strv_builder_end (strings);
 }
 
 /* Checks what section 3.4 of the draft has a client check. */
@@ -347,11 +349,8 @@ goa_mail_oauth_server_new_from_metadata (const char  *issuer,
       return NULL;
     }
 
-  /* Some OpenID Connect servers give no refresh token without this one. */
-  server->scope = g_strdup (array_has (metadata, "scopes_supported", SCOPE_OFFLINE_ACCESS)
-                            ? GOA_MAIL_OAUTH_SCOPE " " SCOPE_OFFLINE_ACCESS
-                            : GOA_MAIL_OAUTH_SCOPE);
-  server->protected_resources = dup_protected_resources (metadata);
+  server->scopes_supported = dup_strings (metadata, "scopes_supported");
+  server->protected_resources = dup_strings (metadata, "protected_resources");
 
   return g_steal_pointer (&server);
 }
@@ -489,6 +488,114 @@ goa_mail_oauth_host_from_input (const char  *input,
   return host;
 }
 
+/* Whether a server that reads "%2F" or a backslash as a slash could find a
+ * dot segment in the percent-encoded @path, and so leave the part of the
+ * server that was matched. GLib has resolved the plain ones.
+ */
+static gboolean
+has_dot_segment (const char *path)
+{
+  g_autofree char *decoded = g_uri_unescape_string (path, NULL);
+  g_auto(GStrv) segments = NULL;
+
+  if (decoded == NULL)
+    return TRUE;
+
+  segments = g_strsplit_set (decoded, "/\\", -1);
+  return g_strv_contains ((const char * const *) segments, ".")
+         || g_strv_contains ((const char * const *) segments, "..");
+}
+
+/* An http or https URL in its one spelling: the host as canonical_host()
+ * has it, no default port, no needless percent-encoding, and the path as
+ * given otherwise. NULL for a URL with userinfo or a dot segment too.
+ */
+static GUri *
+parse_http_uri (const char *input)
+{
+  g_autoptr(GUri) parsed = NULL;
+  g_autofree char *host = NULL;
+  gboolean https;
+  int port;
+
+  /* With this flag GLib decodes only the unreserved characters. */
+  parsed = g_uri_parse (input, G_URI_FLAGS_ENCODED, NULL);
+  if (parsed == NULL)
+    return NULL;
+
+  https = g_str_equal (g_uri_get_scheme (parsed), "https");
+  if ((!https && !g_str_equal (g_uri_get_scheme (parsed), "http"))
+      || g_uri_get_userinfo (parsed) != NULL
+      || has_dot_segment (g_uri_get_path (parsed)))
+    return NULL;
+
+  host = canonical_host (g_uri_get_host (parsed));
+  if (host == NULL)
+    return NULL;
+
+  port = g_uri_get_port (parsed);
+  if (port == (https ? 443 : 80))
+    port = -1;
+
+  return g_uri_build (G_URI_FLAGS_ENCODED, g_uri_get_scheme (parsed), NULL, host, port,
+                      g_uri_get_path (parsed), g_uri_get_query (parsed), g_uri_get_fragment (parsed));
+}
+
+/* The address of a CalDAV or CardDAV server: typed by the person, or from
+ * the caller's own storage. Its query and fragment are dropped. The rule for
+ * plain http is that of goa_mail_oauth_endpoint_is_safe().
+ */
+char *
+goa_mail_oauth_dav_uri_from_input (const char  *issuer,
+                                   const char  *input,
+                                   GError     **error)
+{
+  g_autofree char *trimmed = g_strstrip (g_strdup (input != NULL ? input : ""));
+  g_autoptr(GUri) uri = NULL;
+
+  if (goa_mail_oauth_endpoint_is_safe (issuer, trimmed))
+    uri = parse_http_uri (trimmed);
+  if (uri == NULL)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   _("“%s” is not the secure (https) address of a calendar or contacts server"), trimmed);
+      return NULL;
+    }
+
+  return g_uri_to_string_partial (uri, G_URI_HIDE_QUERY | G_URI_HIDE_FRAGMENT);
+}
+
+/* The draft's rule for a server that does not list its resources: whether
+ * @host, which is canonical, has the issuer's registrable domain.
+ */
+static gboolean
+host_belongs_to_issuer (const GoaMailOAuthServer *server,
+                        const char               *host)
+{
+  g_autoptr(GUri) issuer = NULL;
+  g_autofree char *issuer_host = NULL;
+  const char *domain;
+  const char *issuer_domain;
+
+  issuer = g_uri_parse (server->issuer, G_URI_FLAGS_NONE, NULL);
+  issuer_host = issuer != NULL ? canonical_host (g_uri_get_host (issuer)) : NULL;
+  if (issuer_host == NULL)
+    return FALSE;
+
+  /* These have no registrable domain. The draft permits none of them; the
+   * issuer's own host is as trusted as the issuer.
+   */
+  if (g_hostname_is_ip_address (host) || g_str_equal (host, "localhost"))
+    return g_str_equal (host, issuer_host);
+
+  /* NULL for a name without a dot, a public suffix, and a name under a
+   * top-level domain that is not on the Public Suffix List.
+   */
+  domain = soup_tld_get_base_domain (host, NULL);
+  issuer_domain = soup_tld_get_base_domain (issuer_host, NULL);
+  return domain != NULL && issuer_domain != NULL && g_str_equal (domain, issuer_domain);
+}
+
 /* The value of the resource parameter for the mail server @host, or NULL
  * when it is not a resource server of @server. @host is canonical.
  */
@@ -496,11 +603,6 @@ static const char *
 resource_for_host (const GoaMailOAuthServer *server,
                    const char               *host)
 {
-  g_autoptr(GUri) issuer = NULL;
-  g_autofree char *issuer_host = NULL;
-  const char *domain;
-  const char *issuer_domain;
-
   /* A server that lists its resources lists all of them. */
   if (server->protected_resources != NULL)
     {
@@ -514,34 +616,73 @@ resource_for_host (const GoaMailOAuthServer *server,
       return NULL;
     }
 
-  issuer = g_uri_parse (server->issuer, G_URI_FLAGS_NONE, NULL);
-  issuer_host = issuer != NULL ? canonical_host (g_uri_get_host (issuer)) : NULL;
-  if (issuer_host == NULL)
-    return NULL;
-
-  /* These have no registrable domain. The draft permits none of them; the
-   * issuer's own host is as trusted as the issuer.
-   */
-  if (g_hostname_is_ip_address (host) || g_str_equal (host, "localhost"))
-    return g_str_equal (host, issuer_host) ? host : NULL;
-
-  /* NULL for a name without a dot, a public suffix, and a name under a
-   * top-level domain that is not on the Public Suffix List.
-   */
-  domain = soup_tld_get_base_domain (host, NULL);
-  issuer_domain = soup_tld_get_base_domain (issuer_host, NULL);
-  if (domain == NULL || issuer_domain == NULL || !g_str_equal (domain, issuer_domain))
-    return NULL;
-  return host;
+  return host_belongs_to_issuer (server, host) ? host : NULL;
 }
 
-/* Returns the distinct resource values for @mail_hosts. When one of them is
- * not a resource server of @server, none is returned: an access token must
- * not go there.
+/* The same for @uri, from goa_mail_oauth_dav_uri_from_input(). */
+static const char *
+resource_for_uri (const GoaMailOAuthServer *server,
+                  const char               *uri)
+{
+  g_autoptr(GUri) endpoint = parse_http_uri (uri);
+  const char *best = NULL;
+  gsize best_length = 0;
+
+  if (endpoint == NULL)
+    return NULL;
+
+  if (server->protected_resources == NULL)
+    return host_belongs_to_issuer (server, g_uri_get_host (endpoint)) ? uri : NULL;
+
+  for (gsize i = 0; server->protected_resources[i] != NULL; i++)
+    {
+      g_autoptr(GUri) entry = parse_http_uri (server->protected_resources[i]);
+      const char *entry_path;
+      const char *path;
+      gsize length;
+
+      /* An entry with a query names less than its path does. */
+      if (entry == NULL || g_uri_get_query (entry) != NULL || g_uri_get_fragment (entry) != NULL
+          || !g_str_equal (g_uri_get_scheme (entry), g_uri_get_scheme (endpoint))
+          || !g_str_equal (g_uri_get_host (entry), g_uri_get_host (endpoint))
+          || g_uri_get_port (entry) != g_uri_get_port (endpoint))
+        continue;
+
+      entry_path = g_uri_get_path (entry);
+      length = strlen (entry_path);
+      if (length > 0 && entry_path[length - 1] == '/')
+        length--;
+
+      path = g_uri_get_path (endpoint);
+      if (strncmp (path, entry_path, length) != 0 || (path[length] != '\0' && path[length] != '/'))
+        continue;
+
+      if (best == NULL || length > best_length)
+        {
+          best = server->protected_resources[i];
+          best_length = length;
+        }
+    }
+
+  return best;
+}
+
+static void
+add_resource (GPtrArray  *resources,
+              const char *resource)
+{
+  if (!g_ptr_array_find_with_equal_func (resources, resource, g_str_equal, NULL))
+    g_ptr_array_add (resources, g_strdup (resource));
+}
+
+/* Returns the distinct resource values for @mail_hosts and @dav_uris, which
+ * may be NULL. When one of them is not a resource server of @server, none is
+ * returned: an access token must not go there.
  */
 char **
 goa_mail_oauth_server_dup_resources (const GoaMailOAuthServer  *server,
                                      const char * const        *mail_hosts,
+                                     const char * const        *dav_uris,
                                      GError                   **error)
 {
   g_autoptr(GPtrArray) resources = g_ptr_array_new_with_free_func (g_free);
@@ -569,8 +710,25 @@ goa_mail_oauth_server_dup_resources (const GoaMailOAuthServer  *server,
                        server->issuer, host);
           return NULL;
         }
-      if (!g_ptr_array_find_with_equal_func (resources, resource, g_str_equal, NULL))
-        g_ptr_array_add (resources, g_strdup (resource));
+      add_resource (resources, resource);
+    }
+
+  for (gsize i = 0; dav_uris != NULL && dav_uris[i] != NULL; i++)
+    {
+      g_autofree char *uri = goa_mail_oauth_dav_uri_from_input (server->issuer, dav_uris[i], error);
+      const char *resource;
+
+      if (uri == NULL)
+        return NULL;
+
+      resource = resource_for_uri (server, uri);
+      if (resource == NULL)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                       _("The sign-in service %s is not the one for %s"), server->issuer, uri);
+          return NULL;
+        }
+      add_resource (resources, resource);
     }
 
   g_ptr_array_add (resources, NULL);
@@ -605,6 +763,7 @@ add_array (JsonBuilder *builder,
 
 static char *
 register_client (const GoaMailOAuthServer  *server,
+                 const char                *wanted_scope,
                  const char                *redirect_uri,
                  GCancellable              *cancellable,
                  GError                   **error)
@@ -625,7 +784,7 @@ register_client (const GoaMailOAuthServer  *server,
   add_string (builder, "client_uri", GOA_MATRIX_CLIENT_URI);
   add_string (builder, "application_type", "native");
   add_string (builder, "token_endpoint_auth_method", "none");
-  add_string (builder, "scope", server->scope);
+  add_string (builder, "scope", wanted_scope);
   add_array (builder, "redirect_uris", redirect_uri, NULL);
   add_array (builder, "response_types", "code", NULL);
   add_array (builder, "grant_types", "authorization_code", "refresh_token");
@@ -672,12 +831,12 @@ register_client (const GoaMailOAuthServer  *server,
    * client_secret is ignored: this stays a public client.
    */
   scope = get_string (response, "scope");
-  if ((scope != NULL && !scope_covers (scope, server->scope))
+  if ((scope != NULL && !scope_covers (scope, wanted_scope))
       || (json_object_has_member (response, "redirect_uris")
           && !array_has (response, "redirect_uris", redirect_uri)))
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                   _("The server did not register this app for mail"));
+                   _("The server did not register this app for the access it needs"));
       return NULL;
     }
 
@@ -687,8 +846,47 @@ register_client (const GoaMailOAuthServer  *server,
 /* ---------------------------------------------------------------------------------------------------- */
 /* Authorization */
 
+/* The scopes for mail, and for calendars and contacts when they are wanted.
+ * NULL when the server has no such scope: a token without it is of no use.
+ */
+static char *
+build_scope (const GoaMailOAuthServer  *server,
+             gboolean                   calendars,
+             gboolean                   contacts,
+             GError                   **error)
+{
+  const char * const *supported = (const char * const *) server->scopes_supported;
+  const struct { gboolean wanted; const char *scope; } scopes[] = {
+    { TRUE, GOA_MAIL_OAUTH_SCOPE },
+    { calendars, GOA_MAIL_OAUTH_SCOPE_CALENDARS },
+    { contacts, GOA_MAIL_OAUTH_SCOPE_CONTACTS },
+  };
+  g_autoptr(GString) scope = g_string_new (NULL);
+
+  for (gsize i = 0; i < G_N_ELEMENTS (scopes); i++)
+    {
+      if (!scopes[i].wanted)
+        continue;
+      if (!g_strv_contains (supported, scopes[i].scope))
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                       _("%s does not support open sign-in for this account: %s lacks “%s”"),
+                       server->issuer, "scopes_supported", scopes[i].scope);
+          return NULL;
+        }
+      g_string_append_printf (scope, "%s%s", scope->len > 0 ? " " : "", scopes[i].scope);
+    }
+
+  /* Some OpenID Connect servers give no refresh token without this one. */
+  if (g_strv_contains (supported, SCOPE_OFFLINE_ACCESS))
+    g_string_append (scope, " " SCOPE_OFFLINE_ACCESS);
+
+  return g_string_free (g_steal_pointer (&scope), FALSE);
+}
+
 static char *
 build_authorization_uri (const GoaMailOAuthServer *server,
+                         const char               *scope,
                          const char               *client_id,
                          const char               *redirect_uri,
                          const char               *state,
@@ -703,11 +901,11 @@ build_authorization_uri (const GoaMailOAuthServer *server,
   g_hash_table_insert (query, (gpointer) "response_type", (gpointer) "code");
   g_hash_table_insert (query, (gpointer) "client_id", (gpointer) client_id);
   g_hash_table_insert (query, (gpointer) "redirect_uri", (gpointer) redirect_uri);
-  g_hash_table_insert (query, (gpointer) "scope", server->scope);
+  g_hash_table_insert (query, (gpointer) "scope", (gpointer) scope);
   g_hash_table_insert (query, (gpointer) "state", (gpointer) state);
   g_hash_table_insert (query, (gpointer) "code_challenge", (gpointer) code_challenge);
   g_hash_table_insert (query, (gpointer) "code_challenge_method", (gpointer) "S256");
-  if (scope_covers (server->scope, SCOPE_OFFLINE_ACCESS))
+  if (scope_covers (scope, SCOPE_OFFLINE_ACCESS))
     g_hash_table_insert (query, (gpointer) "prompt", (gpointer) "consent");
   if (login_hint != NULL && *login_hint != '\0')
     g_hash_table_insert (query, (gpointer) "login_hint", (gpointer) login_hint);
@@ -728,10 +926,15 @@ build_authorization_uri (const GoaMailOAuthServer *server,
   return g_string_free (uri, FALSE);
 }
 
-/* @mail_hosts are the hosts that will get the access token. */
+/* @mail_hosts, @caldav_uri and @carddav_uri will get the access token. The
+ * latter two are NULL for an account without calendars or contacts, which
+ * are then not asked for.
+ */
 GoaMailOAuthSignIn *
 goa_mail_oauth_sign_in_new (const GoaMailOAuthServer  *server,
                             const char * const        *mail_hosts,
+                            const char                *caldav_uri,
+                            const char                *carddav_uri,
                             const char                *login_hint,
                             GCancellable              *cancellable,
                             GError                   **error)
@@ -739,9 +942,20 @@ goa_mail_oauth_sign_in_new (const GoaMailOAuthServer  *server,
   g_autoptr(GoaMailOAuthSignIn) self = g_new0 (GoaMailOAuthSignIn, 1);
   g_autofree char *code_challenge = NULL;
   g_auto(GStrv) resources = NULL;
+  const char *dav_uris[3] = { NULL };
+  gsize n_dav_uris = 0;
 
-  resources = goa_mail_oauth_server_dup_resources (server, mail_hosts, error);
+  if (caldav_uri != NULL)
+    dav_uris[n_dav_uris++] = caldav_uri;
+  if (carddav_uri != NULL)
+    dav_uris[n_dav_uris++] = carddav_uri;
+
+  resources = goa_mail_oauth_server_dup_resources (server, mail_hosts, dav_uris, error);
   if (resources == NULL)
+    return NULL;
+
+  self->scope = build_scope (server, caldav_uri != NULL, carddav_uri != NULL, error);
+  if (self->scope == NULL)
     return NULL;
 
   self->issuer = g_strdup (server->issuer);
@@ -754,13 +968,13 @@ goa_mail_oauth_sign_in_new (const GoaMailOAuthServer  *server,
     return NULL;
   goa_matrix_loopback_expect (self->loopback, self->state, self->issuer);
 
-  self->client_id = register_client (server,
+  self->client_id = register_client (server, self->scope,
                                      goa_matrix_loopback_get_registered_uri (self->loopback),
                                      cancellable, error);
   if (self->client_id == NULL)
     return NULL;
 
-  self->authorization_uri = build_authorization_uri (server, self->client_id,
+  self->authorization_uri = build_authorization_uri (server, self->scope, self->client_id,
                                                      goa_matrix_loopback_get_redirect_uri (self->loopback),
                                                      self->state, code_challenge, login_hint,
                                                      (const char * const *) resources);
@@ -771,6 +985,12 @@ const char *
 goa_mail_oauth_sign_in_get_client_id (GoaMailOAuthSignIn *self)
 {
   return self->client_id;
+}
+
+const char *
+goa_mail_oauth_sign_in_get_scope (GoaMailOAuthSignIn *self)
+{
+  return self->scope;
 }
 
 const char *
@@ -788,6 +1008,7 @@ goa_mail_oauth_sign_in_free (GoaMailOAuthSignIn *self)
   g_free (self->issuer);
   g_free (self->token_endpoint);
   g_free (self->client_id);
+  g_free (self->scope);
   g_free (self->state);
   g_free (self->code_verifier);
   g_free (self->authorization_uri);
@@ -820,6 +1041,11 @@ goa_mail_oauth_sign_in_finish (GoaMailOAuthSignIn  *self,
   g_autofree char *code = NULL;
   g_autofree char *issuer = NULL;
   GoaMatrixServer server = { .token_endpoint = self->token_endpoint };
+  const struct { const char *scope; const char *message; } needed[] = {
+    { GOA_MAIL_OAUTH_SCOPE, _("The sign-in did not give access to mail") },
+    { GOA_MAIL_OAUTH_SCOPE_CALENDARS, _("The sign-in did not give access to calendars") },
+    { GOA_MAIL_OAUTH_SCOPE_CONTACTS, _("The sign-in did not give access to contacts") },
+  };
 
   code = goa_matrix_loopback_wait (self->loopback, self->state, timeout_seconds, cancellable, &local_error);
 
@@ -854,12 +1080,12 @@ goa_mail_oauth_sign_in_finish (GoaMailOAuthSignIn  *self,
     }
 
   /* The person may have allowed less than was asked for. */
-  if (tokens->scope != NULL && !scope_covers (tokens->scope, GOA_MAIL_OAUTH_SCOPE))
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
-                   _("The sign-in did not give access to mail"));
-      return NULL;
-    }
+  for (gsize i = 0; tokens->scope != NULL && i < G_N_ELEMENTS (needed); i++)
+    if (scope_covers (self->scope, needed[i].scope) && !scope_covers (tokens->scope, needed[i].scope))
+      {
+        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, needed[i].message);
+        return NULL;
+      }
 
   return g_steal_pointer (&tokens);
 }

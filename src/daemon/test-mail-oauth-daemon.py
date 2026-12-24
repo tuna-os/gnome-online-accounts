@@ -201,8 +201,17 @@ class MailOAuthDaemonTest(unittest.TestCase):
         return dict(re.findall(r"'(\w+)': <'?([^'>]*)'?>", out))
 
     def has_mail(self, account):
+        return self.has_interface(account, "Mail")
+
+    def has_interface(self, account, interface):
+        name = {"Mail": "EmailAddress"}.get(interface, "Uri")
         return gdbus(account, "org.freedesktop.DBus.Properties.Get",
-                     f"{BUS_NAME}.Mail", "EmailAddress").returncode == 0
+                     f"{BUS_NAME}.{interface}", name).returncode == 0
+
+    def set_disabled(self, account, feature, disabled):
+        call(account, "org.freedesktop.DBus.Properties.Set", f"{BUS_NAME}.Account",
+             f"{feature}Disabled", f"<{str(disabled).lower()}>")
+        self.wait_until(lambda: f"{feature}Enabled={str(not disabled).lower()}\n" in read_config())
 
     def remove_account(self, account):
         call(account, f"{BUS_NAME}.Account.Remove")
@@ -259,6 +268,58 @@ class MailOAuthDaemonTest(unittest.TestCase):
                 time.sleep(0.1)
             self.assertEqual(self.has_mail(account), not disabled)
             self.assertIn(f"MailEnabled={str(not disabled).lower()}\n", read_config())
+
+    def test_calendar_and_contacts(self):
+        uris = {"Calendar": "https://dav.example.org/cal/", "Contacts": "https://dav.example.org:8443/card"}
+        account = self.add_account(expired=False, CalDavUri=uris["Calendar"], CardDavUri=uris["Contacts"],
+                                   CalendarEnabled="true", ContactsEnabled="true")
+        for feature, uri in uris.items():
+            with self.subTest(feature=feature):
+                self.assertEqual(self.properties(account, feature),
+                                 {"Uri": uri, "AcceptSslErrors": "false"})
+                self.assertEqual(self.properties(account, "Account")[f"{feature}Disabled"], "false")
+
+    def test_calendar_and_contacts_switches(self):
+        account = self.add_account(expired=False, CalDavUri="https://dav.example.org/cal",
+                                   CardDavUri="https://dav.example.org/card",
+                                   CalendarEnabled="true", ContactsEnabled="true")
+        for feature, other in (("Calendar", "Contacts"), ("Contacts", "Calendar")):
+            for disabled in (True, False):
+                with self.subTest(feature=feature, disabled=disabled):
+                    self.set_disabled(account, feature, disabled)
+                    self.wait_until(lambda: self.has_interface(account, feature) != disabled)
+                    self.assertTrue(self.has_interface(account, other))
+                    self.assertTrue(self.has_mail(account))
+
+    def assert_never_exported(self, account, feature):
+        self.assertFalse(self.has_interface(account, feature))
+        self.assertEqual(self.properties(account, "Account")[f"{feature}Disabled"], "true")
+        self.set_disabled(account, feature, False)
+        # Mail goes away and comes back, so the daemon has read the file.
+        for disabled in (True, False):
+            self.set_disabled(account, "Mail", disabled)
+            self.wait_until(lambda: self.has_mail(account) != disabled)
+        self.assertFalse(self.has_interface(account, feature))
+
+    def test_no_interface_without_an_address(self):
+        account = self.add_account(expired=False, CalDavUri="https://dav.example.org/cal",
+                                   CalendarEnabled="true", ContactsEnabled="false")
+        self.assertTrue(self.has_interface(account, "Calendar"))
+        self.assert_never_exported(account, "Contacts")
+
+    def test_no_interface_for_an_unsafe_address(self):
+        # The issuer is https, so not even loopback http will do.
+        for uri in ("http://dav.example.org/", "http://127.0.0.1:8080/", "https://alice@dav.example.org/",
+                    "https://dav.example.org/dav/..%2fx", "file:///etc/passwd", "dav.example.org", ""):
+            with self.subTest(uri=uri):
+                account = self.add_account(expired=False, Issuer="https://auth.example.org",
+                                           TokenEndpoint="https://auth.example.org/token",
+                                           RevocationEndpoint="", CalDavUri=uri, CardDavUri=uri,
+                                           CalendarEnabled="true", ContactsEnabled="true")
+                self.assertTrue(self.has_mail(account))
+                self.assert_never_exported(account, "Calendar")
+                self.assertFalse(self.has_interface(account, "Contacts"))
+                self.remove_account(account)
 
     def test_fresh_token_is_not_refreshed(self):
         account = self.add_account(expired=False)
