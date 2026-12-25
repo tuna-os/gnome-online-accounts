@@ -1633,6 +1633,41 @@ test_microsoft_others (Fixture       *f,
     }
 }
 
+/* Apple's domains need no DNS. A build without the iCloud provider names
+ * none.
+ */
+static void
+test_icloud_addresses (Fixture       *f,
+                       gconstpointer  data)
+{
+#ifdef GOA_ICLOUD_ENABLED
+  const char *provider = "icloud";
+#else
+  const char *provider = NULL;
+#endif
+
+  f->resolver->broken = TRUE;
+  assert_provider (f, "alice@icloud.com", provider);
+  assert_provider (f, "alice@me.com", provider);
+  assert_provider (f, "alice@mac.com", provider);
+  assert_provider (f, "alice@iCloud.COM", provider);
+  assert_provider (f, "alice@Me.com.", provider);
+  assert_provider (f, "alice@MAC.com.", provider);
+}
+
+static void
+test_icloud_others (Fixture       *f,
+                    gconstpointer  data)
+{
+  assert_provider (f, "alice@notme.com", NULL);
+  assert_provider (f, "alice@icloud.com.example.org", NULL);
+  assert_provider (f, "alice@mail.icloud.com", NULL);
+
+  /* A custom iCloud Mail domain is not routed. */
+  add_mx (f, "example.org", 10, "mx01.mail.icloud.com");
+  assert_provider (f, "alice@example.org", NULL);
+}
+
 /* The certificate has broken.org but not *.broken.org. */
 static void
 test_bad_certificate (Fixture       *f,
@@ -1699,6 +1734,8 @@ main (int    argc,
   ADD ("microsoft/company", test_microsoft_company);
   ADD ("microsoft/preference", test_microsoft_preference);
   ADD ("microsoft/others", test_microsoft_others);
+  ADD ("icloud/addresses", test_icloud_addresses);
+  ADD ("icloud/others", test_icloud_others);
   g_test_add_func ("/discovery/pacc/old-tls", test_pacc_old_tls);
   ADD ("pacc/old-tls/subprocess", test_pacc_old_tls_subprocess);
   ADD ("autoconfig/host", test_autoconfig);

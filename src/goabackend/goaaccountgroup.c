@@ -10,6 +10,7 @@
 #include "config.h"
 
 #include "goaaccountgroup.h"
+#include "goaicloud.h"
 
 struct _GoaAccountGroup
 {
@@ -85,6 +86,17 @@ goa_account_group_new (const GoaDiscovery *discovery)
       add_host (hosts, "login.microsoftonline.com");
       add_host (hosts, "graph.microsoft.com");
       add_member (self, "ms_graph", hosts);
+    }
+  else if (g_strcmp0 (discovery->provider, "icloud") == 0)
+    {
+      GPtrArray *hosts = g_ptr_array_new ();
+
+      /* Fixed by the provider, whatever discovery found. */
+      add_host (hosts, GOA_ICLOUD_IMAP_HOST);
+      add_host (hosts, GOA_ICLOUD_SMTP_HOST);
+      add_url_host (hosts, GOA_ICLOUD_CALDAV_URI);
+      add_url_host (hosts, GOA_ICLOUD_CARDDAV_URI);
+      add_member (self, "icloud", hosts);
     }
   else if (mail != NULL && mail->imap != NULL && mail->smtp != NULL && mail->issuer != NULL)
     {

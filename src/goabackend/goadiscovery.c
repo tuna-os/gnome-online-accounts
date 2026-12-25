@@ -1099,6 +1099,22 @@ discover_srv (GoaDiscovery *discovery,
     srv_dav (discovery, GOA_DISCOVERY_SERVICE_CONTACTS, resolver, "carddavs", "/.well-known/carddav", cancellable);
 }
 
+#ifdef GOA_ICLOUD_ENABLED
+/* ---------------------------------------------------------------------------------------------------- */
+/* iCloud */
+
+/* Whether @domain is one of Apple's mail domains. A custom iCloud Mail
+ * domain is not recognised.
+ */
+static gboolean
+is_icloud (const char *domain)
+{
+  const char *apple[] = { "icloud.com", "me.com", "mac.com", NULL };
+
+  return g_strv_contains (apple, domain);
+}
+#endif
+
 /* ---------------------------------------------------------------------------------------------------- */
 /* Microsoft */
 
@@ -1268,6 +1284,11 @@ goa_discover (SoupSession   *session,
   note_error (discovery, GOA_DISCOVERY_SERVICE_MATRIX, matrix_error);
   discover_groupware (discovery, session, resolver, cancellable);
   discover_nextcloud (discovery, session, cancellable);
+#ifdef GOA_ICLOUD_ENABLED
+  if (is_icloud (discovery->domain))
+    discovery->provider = GOA_ICLOUD_NAME;
+  else
+#endif
   if (is_microsoft (resolver, discovery->domain, cancellable))
     discovery->provider = GOA_MS_GRAPH_NAME;
 
