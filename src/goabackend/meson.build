@@ -174,6 +174,18 @@ test_discovery = executable(
 )
 test('discovery', test_discovery, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
+# The account group's logic, against fake add and remove functions. No
+# dialog uses it yet, so only its test builds it.
+test_account_group = executable(
+  'test-account-group',
+  files('test-account-group.c', 'goaaccountgroup.c'),
+  include_directories: incs,
+  dependencies: [libgoa_dep, gio_dep, libsoup_dep],
+  c_args: cflags,
+  install: false,
+)
+test('account-group', test_account_group, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
+
 # The client of the unofficial Tuta SDK's helper, against a fake helper. No
 # provider uses it yet, so only its test builds it.
 test_tuta_helper = executable(

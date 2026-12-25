@@ -640,6 +640,7 @@ update_account_object (GoaDaemon           *self,
   gboolean ret = FALSE;
   gchar *identity = NULL;
   gchar *presentation_identity;
+  gchar *account_group = NULL;
   gchar *type = NULL;
   gchar *name = NULL;
   GIcon *icon = NULL;
@@ -664,6 +665,7 @@ update_account_object (GoaDaemon           *self,
   presentation_identity = g_key_file_get_string (key_file, group, "PresentationIdentity", NULL);
   is_locked = g_key_file_get_boolean (key_file, group, "IsLocked", NULL);
   is_temporary = g_key_file_get_boolean (key_file, group, "IsTemporary", NULL);
+  account_group = g_key_file_get_string (key_file, group, "Group", NULL);
   if (just_added)
     {
       account = goa_account_skeleton_new ();
@@ -687,6 +689,7 @@ update_account_object (GoaDaemon           *self,
   goa_account_set_presentation_identity (account, presentation_identity);
   goa_account_set_is_locked (account, is_locked);
   goa_account_set_is_temporary (account, is_temporary);
+  goa_account_set_group (account, account_group != NULL ? account_group : "");
 
   error = NULL;
   if (!goa_provider_build_object (provider, object, key_file, group, self->connection, just_added, &error))
@@ -715,6 +718,7 @@ update_account_object (GoaDaemon           *self,
   g_free (type);
   g_free (identity);
   g_free (presentation_identity);
+  g_free (account_group);
   return ret;
 }
 

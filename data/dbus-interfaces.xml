@@ -122,6 +122,14 @@
     -->
     <property name="PresentationIdentity" type="s" access="read"/>
 
+    <!-- Group:
+         The address of the account group this account was added with, so
+         that a user interface can show and remove the accounts of one
+         address together. Empty if the account belongs to no group. It is
+         only a label: it says nothing about who the account signs in as.
+    -->
+    <property name="Group" type="s" access="read"/>
+
     <!-- MailDisabled:
          If %TRUE, the account will not expose any
          #org.gnome.OnlineAccounts.Mail interface. If the account does not

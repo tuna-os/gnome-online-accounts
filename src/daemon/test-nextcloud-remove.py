@@ -135,17 +135,20 @@ class NextcloudRemoveTest(unittest.TestCase):
     def setUp(self):
         self.log = tempfile.TemporaryFile("w+")
         self.addCleanup(self.log.close)
+        self.start_daemon()
+        self.addCleanup(self.stop_daemon)
+
+    def start_daemon(self):
         env = dict(os.environ, G_MESSAGES_DEBUG="all", GIO_USE_PROXY_RESOLVER="dummy")
         self.daemon = subprocess.Popen([DAEMON, "--replace"], env=env,
                                        stdout=self.log, stderr=subprocess.STDOUT)
-        self.addCleanup(self.stop_daemon)
         subprocess.run(["gdbus", "wait", "--session", "--timeout", "20", BUS_NAME], check=True)
 
     def stop_daemon(self):
         self.daemon.terminate()
         self.daemon.wait()
 
-    def add_account(self, base, accept_ssl_errors):
+    def add_account(self, base, accept_ssl_errors=False, **extra):
         details = {
             "Uri": f"{base}/remote.php/webdav",
             "FilesEnabled": "true",
@@ -154,7 +157,7 @@ class NextcloudRemoveTest(unittest.TestCase):
             "CardDavUri": f"{base}/remote.php/dav",
             "ContactsEnabled": "true",
             "AcceptSslErrors": "true" if accept_ssl_errors else "false",
-        }
+        } | extra
         out = gdbus(MANAGER, "Manager.AddAccount", "owncloud", USER, f"{USER}@127.0.0.1",
                     f"{{'password': <'{PASSWORD}'>}}", str(details))
         return re.search(r"'(/[^']+)'", out).group(1)
@@ -179,6 +182,35 @@ class NextcloudRemoveTest(unittest.TestCase):
         self.assertNotIn(PASSWORD, log)
         self.assertNotIn(BASIC, log)
         return log
+
+    def group_of(self, account):
+        result = subprocess.run(
+            ["gdbus", "call", "--session", "--dest", BUS_NAME, "--object-path", account,
+             "--method", "org.freedesktop.DBus.Properties.Get", f"{BUS_NAME}.Account", "Group"],
+            check=True, capture_output=True, text=True)
+        return re.fullmatch(r"\(<'(.*)'>,\)\n", result.stdout).group(1)
+
+    def test_group_is_exposed_and_kept_across_a_restart(self):
+        with fake_nextcloud() as server:
+            member = self.add_account(server.url, Group="alice@example.org")
+            other = self.add_account(server.url)
+        self.assertEqual(self.group_of(member), "alice@example.org")
+        self.assertEqual(self.group_of(other), "")
+        self.stop_daemon()
+        self.start_daemon()
+        self.assertEqual(self.group_of(member), "alice@example.org")
+        self.assertEqual(self.group_of(other), "")
+
+    def test_member_whose_revocation_fails_is_removed(self):
+        with fake_nextcloud(status=503) as server:
+            member = self.add_account(server.url, Group="alice@example.org")
+            other = self.add_account(server.url, Group="alice@example.org")
+            gdbus(member, "Account.Remove")
+        self.assertEqual(len(server.deletes), 1)
+        objects = gdbus_managed_objects()
+        self.assertNotIn(member, objects)
+        self.assertIn(other, objects)
+        self.assertEqual(self.group_of(other), "alice@example.org")
 
     def test_app_password_is_deleted(self):
         with fake_nextcloud() as server:
