@@ -14,8 +14,9 @@
  *   account, which checks the session on EnsureCredentials.
  * - Removing the account closes the session at Tuta. If that fails, goa-daemon
  *   keeps the account, so that removing it can be tried again.
- *
- * The account has no interface yet: nothing can use it but goa-daemon.
+ * - Apps use the account's mail through org.gnome.OnlineAccounts.TunaTuta,
+ *   whose one method runs an allowed operation on that helper. There is no
+ *   org.gnome.OnlineAccounts.Mail: no app can sign in to Tuta itself.
  *
  * TunaOS addition (tuna-os/ohio#399); not in upstream GOA.
  */
@@ -37,6 +38,12 @@
  * D-Bus call.
  */
 #define DAEMON_TIMEOUT_MS (10 * 1000)
+/* An app's operation gets as long as tuta-helper gives it: 90 seconds, and
+ * the time to start. Cutting off a send that then succeeds would send it twice.
+ */
+#define APP_TIMEOUT_MS (100 * 1000)
+/* One call of an account's apps runs, and the others wait for it. */
+#define MAX_APP_CALLS 4
 
 struct _GoaTutaProvider
 {
@@ -74,7 +81,8 @@ get_provider_group (GoaProvider *provider)
 static GoaProviderFeatures
 get_provider_features (GoaProvider *provider)
 {
-  return GOA_PROVIDER_FEATURE_BRANDED;
+  return GOA_PROVIDER_FEATURE_BRANDED |
+         GOA_PROVIDER_FEATURE_MAIL;
 }
 
 static GIcon *
@@ -87,30 +95,53 @@ get_provider_icon (GoaProvider *provider,
 /* ---------------------------------------------------------------------------------------------------- */
 /* goa-daemon's side */
 
-/* The helper of one account. It is never freed, since another thread may be
- * using it; account ids are not used twice.
+/* What goa-daemon keeps for one account. It is never freed, since another
+ * thread may be using it; account ids are not used twice.
  */
-static GoaTutaHelper *
-get_account_helper (GoaObject *object)
+typedef struct
 {
-  static GMutex lock;
-  static GHashTable *helpers;
-  GoaAccount *account = goa_object_peek_account (object);
-  const char *id = goa_account_get_id (account);
-  GoaTutaHelper *helper;
+  GoaTutaHelper *helper;        /* the one that stays running */
+  GMutex use;                   /* held while using it */
 
-  g_mutex_lock (&lock);
-  if (helpers == NULL)
-    helpers = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
-  helper = g_hash_table_lookup (helpers, id);
-  if (helper == NULL)
-    {
-      helper = goa_tuta_helper_new (GOA_TUTA_HELPER, goa_account_get_identity (account));
-      goa_tuta_helper_set_timeout (helper, DAEMON_TIMEOUT_MS);
-      g_hash_table_insert (helpers, g_strdup (id), helper);
-    }
-  g_mutex_unlock (&lock);
+  /* Under accounts_lock: */
+  GCancellable *removal;        /* cancelled while the account is removed */
+  guint n_removals;
+  guint n_calls;                /* calls of apps, running or waiting */
+} AccountState;
+
+static GMutex accounts_lock;
+
+static GoaTutaHelper *
+new_daemon_helper (GoaObject *object)
+{
+  GoaAccount *account = goa_object_peek_account (object);
+  GoaTutaHelper *helper = goa_tuta_helper_new (GOA_TUTA_HELPER, goa_account_get_identity (account));
+
+  goa_tuta_helper_set_timeout (helper, DAEMON_TIMEOUT_MS);
   return helper;
+}
+
+static AccountState *
+get_account_state (GoaObject *object)
+{
+  static GHashTable *states;
+  const char *id = goa_account_get_id (goa_object_peek_account (object));
+  AccountState *state;
+
+  g_mutex_lock (&accounts_lock);
+  if (states == NULL)
+    states = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  state = g_hash_table_lookup (states, id);
+  if (state == NULL)
+    {
+      state = g_new0 (AccountState, 1);
+      state->helper = new_daemon_helper (object);
+      g_mutex_init (&state->use);
+      state->removal = g_cancellable_new ();
+      g_hash_table_insert (states, g_strdup (id), state);
+    }
+  g_mutex_unlock (&accounts_lock);
+  return state;
 }
 
 /* The session in the keyring, or NULL. */
@@ -126,17 +157,16 @@ lookup_session (GoaProvider   *provider,
   return session;
 }
 
+/* Restores on helper the account's session in the keyring. */
 static gboolean
-ensure_credentials_sync (GoaProvider   *provider,
-                         GoaObject     *object,
-                         int           *out_expires_in,
-                         GCancellable  *cancellable,
-                         GError       **error)
+restore_session (GoaProvider    *provider,
+                 GoaObject      *object,
+                 GoaTutaHelper  *helper,
+                 GCancellable   *cancellable,
+                 GError        **error)
 {
   g_autofree char *session = NULL;
-  g_autoptr(JsonObject) result = NULL;
   g_autoptr(GError) local_error = NULL;
-  GoaTutaHelper *helper;
 
   session = lookup_session (provider, object, cancellable, &local_error);
   if (session == NULL)
@@ -145,17 +175,54 @@ ensure_credentials_sync (GoaProvider   *provider,
       return FALSE;
     }
 
-  helper = get_account_helper (object);
   /* The keyring has the newest session: signing in again changes it. */
-  if (goa_tuta_helper_restore_session (helper, session, &local_error))
+  return goa_tuta_helper_restore_session (helper, session, error);
+}
+
+/* Turns a GoaTutaHelper error into the one a D-Bus caller gets. */
+static void
+set_goa_error (GError **error,
+               GError  *tuta_error)
+{
+  int code = g_error_matches (tuta_error, GOA_TUTA_ERROR, GOA_TUTA_ERROR_NOT_AUTHORIZED)
+             || g_error_matches (tuta_error, GOA_ERROR, GOA_ERROR_NOT_AUTHORIZED)
+             ? GOA_ERROR_NOT_AUTHORIZED : GOA_ERROR_FAILED;
+
+  g_set_error_literal (error, GOA_ERROR, code, tuta_error->message);
+}
+
+static gboolean
+ensure_credentials_sync (GoaProvider   *provider,
+                         GoaObject     *object,
+                         int           *out_expires_in,
+                         GCancellable  *cancellable,
+                         GError       **error)
+{
+  g_autoptr(GoaTutaHelper) second = NULL;
+  g_autoptr(JsonObject) result = NULL;
+  g_autoptr(GError) local_error = NULL;
+  AccountState *state = get_account_state (object);
+  GoaTutaHelper *helper = state->helper;
+  gboolean shared;
+
+  /* An app's call may take minutes, and goa-daemon checks one account at a
+   * time: while the helper is in use, a second one checks the session, and
+   * then goes.
+   */
+  shared = g_mutex_trylock (&state->use);
+  if (shared)
+    goa_tuta_helper_set_timeout (helper, DAEMON_TIMEOUT_MS);
+  else
+    helper = second = new_daemon_helper (object);
+
+  if (restore_session (provider, object, helper, cancellable, &local_error))
     result = goa_tuta_helper_call (helper, "list_labels", NULL, cancellable, &local_error);
+  if (shared)
+    g_mutex_unlock (&state->use);
 
   if (result == NULL)
     {
-      int code = g_error_matches (local_error, GOA_TUTA_ERROR, GOA_TUTA_ERROR_NOT_AUTHORIZED)
-                 ? GOA_ERROR_NOT_AUTHORIZED : GOA_ERROR_FAILED;
-
-      g_set_error_literal (error, GOA_ERROR, code, local_error->message);
+      set_goa_error (error, local_error);
       return FALSE;
     }
 
@@ -173,7 +240,8 @@ remove_account_thread (GTask        *task,
 {
   g_autofree char *session = NULL;
   g_autoptr(GError) error = NULL;
-  GoaTutaHelper *helper;
+  AccountState *state = get_account_state (task_data);
+  gboolean signed_out;
 
   /* Without a session there is nothing to close. */
   session = lookup_session (source, task_data, cancellable, &error);
@@ -184,20 +252,45 @@ remove_account_thread (GTask        *task,
       return;
     }
 
-  helper = get_account_helper (task_data);
-  if (!goa_tuta_helper_restore_session (helper, session, &error))
+  /* Do not wait for apps: cancel the running call, which frees the helper,
+   * and refuse the waiting ones and new ones.
+   */
+  g_mutex_lock (&accounts_lock);
+  state->n_removals++;
+  g_cancellable_cancel (state->removal);
+  g_mutex_unlock (&accounts_lock);
+
+  g_mutex_lock (&state->use);
+  goa_tuta_helper_set_timeout (state->helper, DAEMON_TIMEOUT_MS);
+  if (!goa_tuta_helper_restore_session (state->helper, session, &error))
     {
       g_warning ("No Tuta session to close: %s", error->message);
+      g_clear_error (&error);
+      signed_out = TRUE;
+    }
+  else
+    {
+      signed_out = goa_tuta_helper_revoke (state->helper, cancellable, &error);
+    }
+  g_mutex_unlock (&state->use);
+
+  if (signed_out)
+    {
       g_task_return_boolean (task, TRUE);
       return;
     }
 
-  if (goa_tuta_helper_revoke (helper, cancellable, &error))
-    g_task_return_boolean (task, TRUE);
-  else
-    g_task_return_new_error (task, GOA_ERROR, GOA_ERROR_FAILED,
-                             _("Could not sign out at Tuta, so the account was not removed: %s"),
-                             error->message);
+  /* The account stays, so apps may use it again. */
+  g_mutex_lock (&accounts_lock);
+  if (--state->n_removals == 0)
+    {
+      g_object_unref (state->removal);
+      state->removal = g_cancellable_new ();
+    }
+  g_mutex_unlock (&accounts_lock);
+  g_task_return_new_error (task, GOA_ERROR, GOA_ERROR_FAILED,
+                           _("Could not sign out at Tuta, so the account was not removed: %s"),
+                           error->message);
 }
 
 static void
@@ -220,6 +313,208 @@ remove_account_finish (GoaProvider   *provider,
                        GError       **error)
 {
   return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
+/* What apps do with the account: org.gnome.OnlineAccounts.TunaTuta */
+
+/* The mail operations of the helper. Every other one is refused: sign-in and
+ * the session are goa-daemon's, and the rest is not offered yet.
+ */
+static const char * const mail_ops[] = {
+  "sync", "search", "message", "messages", "get_mime", "list_labels",
+  "mark_read", "move", "send", "save_draft", "delete_draft",
+  "create_folder", "rename_folder", "delete_folder",
+  "create_label", "update_label", "delete_label", "apply_labels",
+  "delete", "empty_folder", "import",
+  NULL
+};
+
+static gboolean
+is_mail_enabled (GoaAccount *account)
+{
+  g_autoptr(GKeyFile) goa_conf = goa_util_open_goa_conf ();
+
+  return !goa_account_get_mail_disabled (account)
+         && goa_util_provider_feature_is_enabled (goa_conf, GOA_TUTA_NAME,
+                                                  GOA_PROVIDER_FEATURE_MAIL);
+}
+
+static gboolean
+check_mail_enabled (GoaAccount  *account,
+                    GError     **error)
+{
+  if (is_mail_enabled (account))
+    return TRUE;
+  g_set_error_literal (error, GOA_ERROR, GOA_ERROR_NOT_SUPPORTED,
+                       "Mail is switched off for this account");
+  return FALSE;
+}
+
+/* Runs one operation on the account's helper, after the calls before it. */
+static JsonObject *
+run_in_turn (GoaObject   *object,
+             const char  *op,
+             JsonObject  *params,
+             GError     **error)
+{
+  g_autoptr(GoaProvider) provider = goa_provider_get_for_provider_type (GOA_TUTA_NAME);
+  g_autoptr(GCancellable) removal = NULL;
+  g_autoptr(GError) local_error = NULL;
+  AccountState *state = get_account_state (object);
+  JsonObject *result = NULL;
+  gboolean full;
+
+  g_mutex_lock (&accounts_lock);
+  removal = g_object_ref (state->removal);
+  full = state->n_calls >= MAX_APP_CALLS;
+  if (!full)
+    state->n_calls++;
+  g_mutex_unlock (&accounts_lock);
+  if (full)
+    {
+      g_set_error_literal (error, GOA_ERROR, GOA_ERROR_FAILED,
+                           "Too many calls are waiting for this account. Try again later");
+      return NULL;
+    }
+
+  g_mutex_lock (&state->use);
+  /* The switch may have changed while the call waited. */
+  if (!g_cancellable_is_cancelled (removal)
+      && check_mail_enabled (goa_object_peek_account (object), &local_error))
+    {
+      goa_tuta_helper_set_timeout (state->helper, APP_TIMEOUT_MS);
+      if (restore_session (provider, object, state->helper, removal, &local_error))
+        result = goa_tuta_helper_call (state->helper, op, params, removal, &local_error);
+    }
+  g_mutex_unlock (&state->use);
+
+  g_mutex_lock (&accounts_lock);
+  state->n_calls--;
+  g_mutex_unlock (&accounts_lock);
+
+  if (result != NULL)
+    return result;
+  if (g_cancellable_is_cancelled (removal))
+    g_set_error_literal (error, GOA_ERROR, GOA_ERROR_FAILED,
+                         "The account is being removed");
+  else if (g_error_matches (local_error, GOA_ERROR, GOA_ERROR_NOT_SUPPORTED))
+    g_propagate_error (error, g_steal_pointer (&local_error));
+  else
+    set_goa_error (error, local_error);
+  return NULL;
+}
+
+/* The result of one operation, as JSON, or NULL. */
+static char *
+call_mail (GoaObject   *object,
+           const char  *op,
+           const char  *params,
+           GError     **error)
+{
+  const char *secrets[] = { "session", "pending_session", "password" };
+  g_autoptr(JsonNode) node = NULL;
+  g_autoptr(JsonObject) result = NULL;
+  g_autoptr(JsonNode) result_node = NULL;
+
+  if (!check_mail_enabled (goa_object_peek_account (object), error))
+    return NULL;
+  if (!g_strv_contains (mail_ops, op))
+    {
+      g_set_error_literal (error, GOA_ERROR, GOA_ERROR_NOT_SUPPORTED,
+                           "Not a mail operation of a Tuta account");
+      return NULL;
+    }
+  node = json_from_string (params, NULL);
+  if (node == NULL || !JSON_NODE_HOLDS_OBJECT (node))
+    {
+      g_set_error_literal (error, GOA_ERROR, GOA_ERROR_FAILED,
+                           "The parameters are not a JSON object");
+      return NULL;
+    }
+
+  result = run_in_turn (object, op, json_node_get_object (node), error);
+  if (result == NULL)
+    return NULL;
+
+  /* No mail operation replies with these. Should one, the app gets none. */
+  for (guint i = 0; i < G_N_ELEMENTS (secrets); i++)
+    json_object_remove_member (result, secrets[i]);
+  result_node = json_node_init_object (json_node_alloc (), result);
+  return json_to_string (result_node, FALSE);
+}
+
+/* Runs in a worker thread: the helper takes its time. The caller filter has
+ * let the caller through.
+ */
+static gboolean
+on_handle_call (GoaTunaTuta           *iface,
+                GDBusMethodInvocation *invocation,
+                const char            *op,
+                const char            *params,
+                gpointer               user_data)
+{
+  g_autoptr(GDBusObject) object = g_dbus_interface_dup_object (G_DBUS_INTERFACE (iface));
+  g_autofree char *result = NULL;
+  GError *error = NULL;
+
+  if (object == NULL)
+    g_set_error_literal (&error, GOA_ERROR, GOA_ERROR_FAILED, "The account is gone");
+  else
+    result = call_mail (GOA_OBJECT (object), op, params, &error);
+
+  if (result == NULL)
+    g_dbus_method_invocation_take_error (invocation, error);
+  else
+    goa_tuna_tuta_complete_call (iface, invocation, result);
+  return TRUE;
+}
+
+static gboolean
+build_object (GoaProvider         *provider,
+              GoaObjectSkeleton   *object,
+              GKeyFile            *key_file,
+              const char          *group,
+              GDBusConnection     *connection,
+              gboolean             just_added,
+              GError             **error)
+{
+  g_autoptr(GoaAccount) account = NULL;
+  g_autoptr(GDBusInterface) iface = NULL;
+  g_autoptr(GKeyFile) goa_conf = NULL;
+  gboolean mail_enabled;
+
+  if (!GOA_PROVIDER_CLASS (goa_tuta_provider_parent_class)->build_object (provider, object, key_file, group,
+                                                                          connection, just_added, error))
+    return FALSE;
+
+  iface = g_dbus_object_get_interface (G_DBUS_OBJECT (object), "org.gnome.OnlineAccounts.TunaTuta");
+  if (iface == NULL)
+    {
+      g_autoptr(GoaTunaTuta) tuta = goa_tuna_tuta_skeleton_new ();
+
+      g_dbus_interface_skeleton_set_flags (G_DBUS_INTERFACE_SKELETON (tuta),
+                                           G_DBUS_INTERFACE_SKELETON_FLAGS_HANDLE_METHOD_INVOCATIONS_IN_THREAD);
+      g_signal_connect (tuta, "handle-call", G_CALLBACK (on_handle_call), NULL);
+      g_dbus_object_skeleton_add_interface (G_DBUS_OBJECT_SKELETON (object),
+                                            G_DBUS_INTERFACE_SKELETON (tuta));
+    }
+
+  if (just_added)
+    {
+      account = goa_object_get_account (GOA_OBJECT (object));
+      goa_conf = goa_util_open_goa_conf ();
+      /* On unless it was switched off: AddAccount gives no MailEnabled key. */
+      mail_enabled = goa_util_provider_feature_is_enabled (goa_conf, GOA_TUTA_NAME, GOA_PROVIDER_FEATURE_MAIL)
+                     && (!g_key_file_has_key (key_file, group, "MailEnabled", NULL)
+                         || g_key_file_get_boolean (key_file, group, "MailEnabled", NULL));
+      goa_account_set_mail_disabled (account, !mail_enabled);
+      g_signal_connect (account, "notify::mail-disabled",
+                        G_CALLBACK (goa_util_account_notify_property_cb),
+                        (gpointer) "MailEnabled");
+    }
+
+  return TRUE;
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
@@ -669,6 +964,7 @@ goa_tuta_provider_class_init (GoaTutaProviderClass *klass)
   provider_class->get_provider_group      = get_provider_group;
   provider_class->get_provider_features   = get_provider_features;
   provider_class->get_provider_icon       = get_provider_icon;
+  provider_class->build_object            = build_object;
   provider_class->add_account             = add_account;
   provider_class->refresh_account         = refresh_account;
   provider_class->remove_account          = remove_account;

@@ -69,6 +69,9 @@ def answer(request):
     folder = request.get("folder")
     if folder == "crash":
         sys.exit(1)
+    # "sleep:N" takes N seconds, as a long sync or send does.
+    if folder is not None and folder.startswith("sleep:"):
+        time.sleep(float(folder.split(":")[1]))
     if folder == "hang":
         time.sleep(60)
     if folder == "garbage":
@@ -77,6 +80,10 @@ def answer(request):
         return {"error": {"code": "session_revoked"}}
     if folder == "throttled":
         return {"error": {"code": "rate_limited"}}
+    # What no app may see, should a reply ever carry it.
+    if folder == "leak":
+        return {"result": {"labels": [], "session": session, "pending_session": session,
+                           "password": PASSWORD}}
     return {"result": {"labels": []}}
 
 

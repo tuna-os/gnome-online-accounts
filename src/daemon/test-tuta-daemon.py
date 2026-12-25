@@ -27,12 +27,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 TOOLS = ("dbus-run-session", "gdbus", "gnome-keyring-daemon")
 BUS_NAME = "org.gnome.OnlineAccounts"
 MANAGER = "/org/gnome/OnlineAccounts/Manager"
 NOT_AUTHORIZED = "org.gnome.OnlineAccounts.Error.NotAuthorized"
+NOT_SUPPORTED = "org.freedesktop.Goa.Error.NotSupported"
+FAILED = "org.freedesktop.Goa.Error.Failed"
+TUTA = f"{BUS_NAME}.TunaTuta"
+# The mail operations of the helper that an app may ask for.
+ALLOWED = ("sync", "search", "message", "messages", "get_mime", "list_labels", "mark_read",
+           "move", "send", "save_draft", "delete_draft", "create_folder", "rename_folder",
+           "delete_folder", "create_label", "update_label", "delete_label", "apply_labels",
+           "delete", "empty_folder", "import")
 
 
 def gdbus(path, method, *args):
@@ -92,7 +101,9 @@ class TutaTestCase(unittest.TestCase):
         # In every test: the session is in the keyring and nowhere else, and
         # the daemon has no password to give the helper.
         self.log.seek(0)
-        self.assertNotIn("token-", self.log.read())
+        log = self.log.read()
+        self.assertNotIn("token-", log)
+        self.assertNotIn("CRITICAL", log)
         self.assertNotIn("token-", read_config())
         for _, request in self.requests():
             self.assertNotIn("password", request)
@@ -136,7 +147,15 @@ class TutaTestCase(unittest.TestCase):
         pairs = ", ".join(f"'{key}': '{value}'" for key, value in details.items())
         out = call(MANAGER, f"{BUS_NAME}.Manager.AddAccount", "imap_smtp", address, address,
                    "{'imap-password': <'secret'>}", f"{{{pairs}}}")
-        return re.search(r"'(/[^']+)'", out).group(1)
+        return self.added(out)
+
+    def added(self, out):
+        """The path of a new account, which is removed after the test: an id
+        is the time and a count of this daemon, so a later test's daemon could
+        give it again."""
+        account = re.search(r"'(/[^']+)'", out).group(1)
+        self.addCleanup(gdbus, account, f"{BUS_NAME}.Account.Remove")
+        return account
 
     def set_fake(self, flag, on=True):
         path = f"{self.requests_path}.{flag}"
@@ -151,7 +170,7 @@ class TutaTestCase(unittest.TestCase):
         session = json.dumps({"login": address, "access_token": token})
         out = call(MANAGER, f"{BUS_NAME}.Manager.AddAccount", "tuta", address, address,
                    f"{{'session': <'{session}'>}}", "@a{ss} {}")
-        return re.search(r"'(/[^']+)'", out).group(1)
+        return self.added(out)
 
     def account_property(self, account, name):
         out = call(account, "org.freedesktop.DBus.Properties.Get", f"{BUS_NAME}.Account", name)
@@ -173,6 +192,233 @@ class TutaTestCase(unittest.TestCase):
 
 
 class TutaDaemonTest(TutaTestCase):
+    def tuta_call(self, account, op, params="{}"):
+        quote = lambda text: "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+        return gdbus(account, f"{TUTA}.Call", quote(op), quote(params))
+
+    def tuta_result(self, account, op, params="{}"):
+        result = self.tuta_call(account, op, params)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(re.fullmatch(r"\('(.*)',\)\n", result.stdout).group(1))
+
+    def set_mail_disabled(self, account, disabled):
+        call(account, "org.freedesktop.DBus.Properties.Set", f"{BUS_NAME}.Account",
+             "MailDisabled", "<true>" if disabled else "<false>")
+        self.assertEqual(self.account_property(account, "MailDisabled"),
+                         "true" if disabled else "false")
+
+    def ops(self):
+        return [request["op"] for _, request in self.requests()]
+
+    def assert_refused_call(self, account, op, params="{}", error=NOT_SUPPORTED):
+        before = self.requests()
+        result = self.tuta_call(account, op, params)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(error, result.stderr)
+        self.assertNotIn("token-", result.stderr)
+        self.assertEqual(self.requests(), before)
+
+    def app_requests(self):
+        """The requests without the session checks, which goa-daemon also
+        makes on its own for a new account."""
+        return [(pid, r) for pid, r in self.requests() if r["op"] != "list_labels"]
+
+    def app_ops(self):
+        return [request["op"] for _, request in self.app_requests()]
+
+    def start_call(self, account, op, folder=None):
+        """A call that goes on while the test does more."""
+        params = "{}" if folder is None else json.dumps({"folder": folder})
+        process = subprocess.Popen(
+            ["gdbus", "call", "--session", "--timeout", "60", "--dest", BUS_NAME,
+             "--object-path", account, "--method", f"{TUTA}.Call", op, params],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        return process
+
+    def start_slow_call(self, account, seconds, op="send"):
+        """A call that the helper has, and takes its time with."""
+        process = self.start_call(account, op, f"sleep:{seconds}")
+        self.wait_until(lambda: op in self.ops())
+        return process
+
+    def wait_until(self, condition, seconds=10):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+
+    def finish(self, process):
+        stdout, stderr = process.communicate(timeout=60)
+        self.assertNotIn("token-", stdout + stderr)
+        return process.returncode, stderr
+
+    def test_a_call_may_take_longer_than_the_session_check(self):
+        account = self.add_account("quin")
+        self.assertEqual(self.tuta_result(account, "send", '{"folder": "sleep:12"}'),
+                         {"labels": []})
+        self.assertEqual(self.app_ops(), ["send"])
+
+    def test_removal_does_not_wait_for_calls(self):
+        account = self.add_account("rae")
+        slow = self.start_slow_call(account, 45)
+        queued = [self.start_call(account, "move") for _ in range(3)]
+        time.sleep(1)
+        started = time.monotonic()
+        call(account, f"{BUS_NAME}.Account.Remove")
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertFalse(self.exists(account))
+        for process in [slow, *queued]:
+            returncode, stderr = self.finish(process)
+            self.assertNotEqual(returncode, 0)
+            self.assertIn("being removed", stderr)
+        # The waiting calls never reached a helper.
+        self.assertEqual(self.app_ops(), ["send", "revoke"])
+
+    def test_calls_work_again_after_a_removal_that_failed(self):
+        account = self.add_account("sam")
+        self.set_fake("refuse")
+        slow = self.start_slow_call(account, 45)
+        result = gdbus(account, f"{BUS_NAME}.Account.Remove")
+        self.assertIn("revoke_failed", result.stderr)
+        self.assertNotEqual(self.finish(slow)[0], 0)
+        self.assertEqual(self.tuta_result(account, "list_labels"), {"labels": []})
+        self.set_fake("refuse", False)
+
+    def test_the_session_check_does_not_wait_for_calls(self):
+        account = self.add_account("tam")
+        slow = self.start_slow_call(account, 15)
+        started = time.monotonic()
+        self.assert_session_works(account)
+        self.assertLess(time.monotonic() - started, 10)
+        # The call was not cut off for it.
+        self.assertIsNone(slow.poll())
+        self.assertEqual(self.finish(slow)[0], 0)
+        calls_helper = self.app_requests()[0][0]
+        self.assertNotEqual(self.requests()[-1][0], calls_helper)
+        # With no call going on, the check uses the calls' helper again.
+        self.assert_session_works(account)
+        self.assertEqual(self.requests()[-1][0], calls_helper)
+
+    def test_only_a_few_calls_wait(self):
+        account = self.add_account("uma")
+        slow = self.start_slow_call(account, 8)
+        others = [self.start_call(account, "move") for _ in range(5)]
+        # One runs and three wait: the other two are refused at once.
+        self.wait_until(lambda: sum(p.poll() is not None for p in others) == 2, 6)
+        self.assertIsNone(slow.poll())
+        results = [self.finish(process) for process in others]
+        refused = [stderr for returncode, stderr in results if returncode != 0]
+        self.assertEqual(len(refused), 2)
+        for stderr in refused:
+            self.assertIn("Too many calls", stderr)
+        self.assertEqual(self.finish(slow)[0], 0)
+        self.assertEqual(self.app_ops(), ["send", "move", "move", "move"])
+        self.assertEqual(self.tuta_result(account, "list_labels"), {"labels": []})
+
+    def test_a_waiting_call_reads_the_mail_switch(self):
+        account = self.add_account("val")
+        slow = self.start_slow_call(account, 5)
+        queued = self.start_call(account, "move")
+        time.sleep(1)
+        self.set_mail_disabled(account, True)
+        returncode, stderr = self.finish(queued)
+        self.assertNotEqual(returncode, 0)
+        self.assertIn(NOT_SUPPORTED, stderr)
+        self.assertEqual(self.finish(slow)[0], 0)
+        self.assertEqual(self.app_ops(), ["send"])
+
+    def test_apps_calls_go_through_the_one_helper(self):
+        account = self.add_account("ivy")
+        for op in ALLOWED:
+            self.assertEqual(self.tuta_result(account, op), {"labels": []}, op)
+        self.assertEqual(self.tuta_result(account, "sync", '{"folder": "a/b", "limit": 5}'),
+                         {"labels": []})
+        self.assert_session_works(account)
+        requests = self.requests()
+        self.assertEqual(len({pid for pid, _ in requests}), 1)
+        self.assertEqual(self.ops(), [*ALLOWED, "sync", "list_labels"])
+        _, sync = requests[len(ALLOWED)]
+        self.assertEqual((sync["folder"], sync["limit"]), ("a/b", 5))
+        self.assertEqual(sync["session"]["access_token"], "token-1")
+        # The account has no Mail interface, with which an app would sign in.
+        result = gdbus(account, "org.freedesktop.DBus.Properties.GetAll", f"{BUS_NAME}.Mail")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("No such interface", result.stderr)
+
+    def test_the_first_call_restores_the_session(self):
+        account = self.add_account("jan")
+        self.stop_daemon()
+        self.start_daemon()
+        self.assertEqual(self.tuta_result(account, "list_labels"), {"labels": []})
+        self.assertEqual(self.requests()[-1][1]["session"]["access_token"], "token-1")
+
+    def test_other_operations_and_credentials_are_refused(self):
+        account = self.add_account("kim")
+        for op in ("login", "cancel_sign_in", "revoke", "serve", "watch", "contact_passwords",
+                   "store_contact_passwords", "contacts_sync", "contact_save",
+                   "contact_delete", "calendars", "calendar_events", "SYNC", ""):
+            with self.subTest(op=op):
+                self.assert_refused_call(account, op)
+        for member in ("version", "op", "session", "pending_session", "password"):
+            with self.subTest(member=member):
+                self.assert_refused_call(account, "sync", json.dumps({member: "x"}),
+                                         error=FAILED)
+        for params in ("", "[]", "1", "{"):
+            with self.subTest(params=params):
+                self.assert_refused_call(account, "sync", params,
+                                         error=FAILED)
+
+    def test_no_reply_carries_a_secret(self):
+        account = self.add_account("lee")
+        result = self.tuta_call(account, "sync", '{"folder": "leak"}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for secret in ("token-", "session", "password"):
+            self.assertNotIn(secret, result.stdout)
+        self.assertIn("labels", result.stdout)
+
+    def test_a_call_on_a_session_that_ended(self):
+        account = self.add_account("mia")
+        self.set_fake("ended")
+        result = self.tuta_call(account, "sync")
+        self.assertIn(NOT_AUTHORIZED, result.stderr)
+        self.assertNotIn("token-", result.stderr)
+
+    def test_mail_switched_off(self):
+        account = self.add_account("nat")
+        self.assertEqual(self.account_property(account, "MailDisabled"), "false")
+        self.set_mail_disabled(account, True)
+        self.assert_refused_call(account, "sync")
+        # The session is still checked, as without a switch.
+        self.assert_session_works(account)
+        self.stop_daemon()
+        self.start_daemon()
+        self.assertEqual(self.account_property(account, "MailDisabled"), "true")
+        self.assert_refused_call(account, "sync")
+        self.set_mail_disabled(account, False)
+        self.assertEqual(self.tuta_result(account, "list_labels"), {"labels": []})
+        self.set_mail_disabled(account, True)
+        call(account, f"{BUS_NAME}.Account.Remove")
+        self.assertEqual(self.ops()[-1], "revoke")
+        self.assertFalse(self.exists(account))
+
+    def test_mail_that_goa_conf_turns_off_later_is_off(self):
+        account = self.add_account("oda")
+        self.assertEqual(self.tuta_result(account, "list_labels"), {"labels": []})
+        for section in ("tuta", "all"):
+            with self.subTest(section=section):
+                self.write_goa_conf(f"[{section}]\nmail=false\n")
+                self.assert_refused_call(account, "sync")
+                self.assert_session_works(account)
+
+    def test_no_call_after_removal(self):
+        account = self.add_account("pat")
+        self.assertEqual(self.tuta_result(account, "list_labels"), {"labels": []})
+        call(account, f"{BUS_NAME}.Account.Remove")
+        self.assertEqual(self.ops()[-1], "revoke")
+        self.assert_refused_call(account, "sync", error="org.freedesktop.DBus.Error")
+
     def test_the_keyring_has_only_the_session(self):
         account = self.add_account("ada")
         self.assertEqual(self.account_property(account, "ProviderType"), "tuta")
@@ -248,7 +494,7 @@ class TutaDaemonTest(TutaTestCase):
                 self.assertIn("Account is disabled", result.stderr)
                 self.assertEqual(self.account_property(account, "AttentionNeeded"), "false")
 
-    def test_goa_conf_has_no_switch_for_a_tuta_account(self):
+    def test_goa_conf_does_not_stop_the_session_check(self):
         self.write_goa_conf("[all]\nmail=false\ncalendar=false\ncontacts=false\n")
         account = self.add_account("gil")
         self.assert_session_works(account)

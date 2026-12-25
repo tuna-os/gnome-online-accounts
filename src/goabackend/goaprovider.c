@@ -1071,11 +1071,10 @@ goa_provider_ensure_credentials_sync (GoaProvider     *self,
         }
     }
 
-  /* A provider without any feature has nothing to switch off (Tuta). Ask the
-   * class: @features has already lost what goa.conf turns off.
+  /* A Tuta account's session is checked whether or not its mail is on: it
+   * stays open at Tuta either way.
    */
-  if (disabled
-      && (GOA_PROVIDER_GET_CLASS (self)->get_provider_features (self) & ~GOA_PROVIDER_FEATURE_BRANDED) != 0)
+  if (disabled && !g_str_equal (goa_provider_get_provider_type (self), GOA_TUTA_NAME))
     {
       g_set_error_literal (error, GOA_ERROR, GOA_ERROR_NOT_SUPPORTED, _("Account is disabled"));
       goto out;

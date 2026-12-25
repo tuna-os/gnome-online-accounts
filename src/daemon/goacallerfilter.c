@@ -62,7 +62,7 @@ struct _GoaCallerFilter
   GHashTable *verified;
 };
 
-/* The methods that hand out a credential. */
+/* The methods that hand out a credential, or an account's data. */
 static const struct
 {
   const char *interface;
@@ -72,6 +72,8 @@ static const struct
   { IFACE "OAuthBased", "GetAccessToken" },
   { IFACE "PasswordBased", "GetPassword" },
   { IFACE "Ticketing", "GetTicket" },
+  /* Not a credential: an account's mail itself. */
+  { IFACE "TunaTuta", "Call" },
 };
 
 /* What a grant can name, and the interface an account has while the feature
@@ -88,6 +90,8 @@ static const struct
   { "documents", IFACE "Documents" },
   { "files", IFACE "Files" },
   { "mail", IFACE "Mail" },
+  /* A Tuta account has no Mail interface. Its Call checks the mail switch. */
+  { "mail", IFACE "TunaTuta" },
   { "maps", IFACE "Maps" },
   { "music", IFACE "Music" },
   { "photos", IFACE "Photos" },

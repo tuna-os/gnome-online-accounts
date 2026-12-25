@@ -1,4 +1,8 @@
 dbus_ifaces = files('dbus-interfaces.xml')
+# TunaOS addition: only a build with the Tuta provider has its interface.
+if enable_tuta
+  dbus_ifaces += files('tuta-dbus-interfaces.xml')
+endif
 
 subdir('icons')
 

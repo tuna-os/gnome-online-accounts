@@ -70,7 +70,7 @@ if enable_tuta and python3.found() and get_option('tuta_helper').endswith('test-
     args: [files('test-tuta-daemon.py'), goa_daemon, join_paths(get_option('sysconfdir'), 'goa.conf')],
     # It writes that file, which the other tests' goa-daemons read too.
     is_parallel: false,
-    timeout: 120,
+    timeout: 240,
   )
 
   # The provider's dialog, on an X server of its own: skipped without xvfb-run.

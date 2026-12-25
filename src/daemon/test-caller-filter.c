@@ -339,6 +339,17 @@ handle_ensure_credentials (GoaAccount *iface, GDBusMethodInvocation *invocation,
   return TRUE;
 }
 
+#ifdef GOA_TUTA_ENABLED
+static gboolean
+handle_tuta_call (GoaTunaTuta *iface, GDBusMethodInvocation *invocation,
+                  const char *op, const char *params, Fixture *f)
+{
+  g_atomic_int_inc (&f->handled);
+  goa_tuna_tuta_complete_call (iface, invocation, "{}");
+  return TRUE;
+}
+#endif
+
 /* The interfaces of an account, by their short names. The filter is attached
  * first, as goa-daemon does, so it covers interfaces that come later.
  */
@@ -383,6 +394,13 @@ add_account (Fixture *f, gboolean threaded, const char *first, ...)
           iface = G_DBUS_INTERFACE_SKELETON (goa_ticketing_skeleton_new ());
           g_signal_connect (iface, "handle-get-ticket", G_CALLBACK (handle_get_ticket), f);
         }
+#ifdef GOA_TUTA_ENABLED
+      else if (g_str_equal (name, "TunaTuta"))
+        {
+          iface = G_DBUS_INTERFACE_SKELETON (goa_tuna_tuta_skeleton_new ());
+          g_signal_connect (iface, "handle-call", G_CALLBACK (handle_tuta_call), f);
+        }
+#endif
       else if (g_str_equal (name, "Mail"))
         iface = G_DBUS_INTERFACE_SKELETON (goa_mail_skeleton_new ());
       else if (g_str_equal (name, "Calendar"))
@@ -478,6 +496,37 @@ test_granted (Fixture *f, gconstpointer unused)
   /* Every feature switched off: nothing the app can have a grant for. */
   assert_refused (f, bare, "PasswordBased", "GetPassword", PASSWORD_ID);
 }
+
+#ifdef GOA_TUTA_ENABLED
+#define TUTA_CALL g_variant_new ("(ss)", "sync", "{}")
+
+/* A Tuta account has no Mail interface: its calls need the mail grant. */
+static void
+test_tuta (Fixture *f, gconstpointer unused)
+{
+  g_autofree char *path = add_account (f, TRUE, "Account", "TunaTuta", NULL);
+  g_autofree char *granted = g_build_filename (f->shipped, "org.example.App.conf", NULL);
+
+  /* A host process. */
+  assert_allowed (f, path, "TunaTuta", "Call", TUTA_CALL);
+
+  /* The id of a granted app, from anybody else. */
+  grant (f->shipped, "org.example.App", "[Grant]\nFeatures=mail\n");
+  set_signed_app (f, "org.example.App", "org.example.App", IMPOSTOR);
+  assert_refused (f, path, "TunaTuta", "Call", TUTA_CALL);
+  g_assert_cmpint (g_remove (granted), ==, 0);
+
+  set_app (f, "org.example.App");
+  assert_refused (f, path, "TunaTuta", "Call", TUTA_CALL);
+  grant (f->shipped, "org.example.App", "[Grant]\nFeatures=calendar;contacts;files\n");
+  assert_refused (f, path, "TunaTuta", "Call", TUTA_CALL);
+  grant (f->shipped, "org.example.App", "[Grant]\nFeatures=mail\n");
+  assert_allowed (f, path, "TunaTuta", "Call", TUTA_CALL);
+  /* A caller that cannot be identified. */
+  set_flatpak_info (f, "garbage");
+  assert_refused (f, path, "TunaTuta", "Call", TUTA_CALL);
+}
+#endif
 
 /* Every method that returns a credential, with both ways GDBus dispatches. */
 static void
@@ -947,6 +996,9 @@ main (int argc, char *argv[])
   ADD ("host", NULL, setup, test_host);
   ADD ("granted", NULL, setup, test_granted);
   ADD ("no-grant", NULL, setup, test_no_grant);
+#ifdef GOA_TUTA_ENABLED
+  ADD ("tuta", NULL, setup, test_tuta);
+#endif
   ADD ("unfiltered", NULL, setup, test_unfiltered);
   ADD ("unidentified", NULL, setup, test_unidentified);
   ADD ("impostor", NULL, setup, test_impostor);
