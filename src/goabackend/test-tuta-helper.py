@@ -43,6 +43,9 @@ def answer(request):
             if request["totp"] != "123456":
                 return {"error": {"code": "second_factor_failed",
                                   "pending_session": pending}}
+        # "slow" accounts give a test the time to act while they sign in.
+        if user.startswith("slow"):
+            time.sleep(3)
         sign_ins += 1
         return {"result": {"session": {"login": request["email"],
                                        "access_token": f"token-{sign_ins}"}}}
@@ -54,8 +57,11 @@ def answer(request):
     if not session.get("access_token", "").startswith("token"):
         return {"error": {"code": "session_invalid"}}
     user = session["login"].split("@")[0]
+    # A test makes these files to change the answers of a running helper.
+    if os.path.exists(os.environ["FAKE_TUTA_LOG"] + ".ended"):
+        return {"error": {"code": "session_revoked"}}
     if op == "revoke":
-        if user.endswith("stuck"):
+        if user.endswith("stuck") or os.path.exists(os.environ["FAKE_TUTA_LOG"] + ".refuse"):
             return {"error": {"code": "revoke_failed"}}
         if user == "gone":
             return {"error": {"code": "session_revoked"}}

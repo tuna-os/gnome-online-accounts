@@ -108,6 +108,10 @@ if enable_icloud
   libgoa_backend_sources += files('goaicloud.c', 'goaicloudprovider.c')
 endif
 
+if enable_tuta
+  libgoa_backend_sources += files('goatutahelper.c', 'goatutaprovider.c')
+endif
+
 libgoa_backend = shared_library(
   goa_backend_api_name,
   libgoa_backend_sources,
@@ -186,8 +190,8 @@ test_account_group = executable(
 )
 test('account-group', test_account_group, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
-# The client of the unofficial Tuta SDK's helper, against a fake helper. No
-# provider uses it yet, so only its test builds it.
+# The client of the unofficial Tuta SDK's helper, against a fake helper. It is
+# built whether or not the provider is.
 test_tuta_helper = executable(
   'test-tuta-helper',
   files('test-tuta-helper.c', 'goatutahelper.c'),

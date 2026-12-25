@@ -224,6 +224,14 @@ config_h.set_quoted('GOA_ICLOUD_NAME', 'icloud')
 enable_icloud = get_option('icloud')
 config_h.set('GOA_ICLOUD_ENABLED', enable_icloud)
 
+# Tuta, through the unofficial SDK's helper (TunaOS addition)
+config_h.set_quoted('GOA_TUTA_NAME', 'tuta')
+enable_tuta = get_option('tuta')
+config_h.set('GOA_TUTA_ENABLED', enable_tuta)
+# Fixed at build time: the helper gets the password.
+tuta_helper = get_option('tuta_helper')
+config_h.set_quoted('GOA_TUTA_HELPER', tuta_helper != '' ? tuta_helper : goa_libexecdir / 'tuta-helper')
+
 # Microsoft Graph API account
 config_h.set_quoted('GOA_MS_GRAPH_NAME', 'ms_graph')
 
@@ -303,6 +311,7 @@ summary({
     'Matrix': enable_matrix,
     'Mail (OAuth)': enable_mail_oauth,
     'iCloud': enable_icloud,
+    'Tuta (unofficial)': enable_tuta,
   },
   bool_yn: true,
   section: 'Providers',

@@ -34,6 +34,9 @@
 #ifdef GOA_ICLOUD_ENABLED
 #include "goaicloudprovider.h"
 #endif
+#ifdef GOA_TUTA_ENABLED
+#include "goatutaprovider.h"
+#endif
 #ifdef GOA_MAIL_OAUTH_ENABLED
 #include "goamailoauthprovider.h"
 #endif
@@ -1068,7 +1071,11 @@ goa_provider_ensure_credentials_sync (GoaProvider     *self,
         }
     }
 
-  if (disabled)
+  /* A provider without any feature has nothing to switch off (Tuta). Ask the
+   * class: @features has already lost what goa.conf turns off.
+   */
+  if (disabled
+      && (GOA_PROVIDER_GET_CLASS (self)->get_provider_features (self) & ~GOA_PROVIDER_FEATURE_BRANDED) != 0)
     {
       g_set_error_literal (error, GOA_ERROR, GOA_ERROR_NOT_SUPPORTED, _("Account is disabled"));
       goto out;
@@ -1212,6 +1219,9 @@ static struct
 #endif
 #ifdef GOA_ICLOUD_ENABLED
   { GOA_ICLOUD_NAME, goa_icloud_provider_get_type },
+#endif
+#ifdef GOA_TUTA_ENABLED
+  { GOA_TUTA_NAME, goa_tuta_provider_get_type },
 #endif
 #ifdef GOA_MAIL_OAUTH_ENABLED
   { GOA_MAIL_OAUTH_NAME, goa_mail_oauth_provider_get_type },

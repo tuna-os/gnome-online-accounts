@@ -61,6 +61,41 @@ if enable_icloud and python3.found()
   )
 endif
 
+# Only against the fake helper: it must not reach Tuta.
+if enable_tuta and python3.found() and get_option('tuta_helper').endswith('test-tuta-helper.py')
+  test(
+    'tuta-daemon',
+    python3,
+    # The second path is GOA_CONF_FILENAME, as src/goabackend builds it.
+    args: [files('test-tuta-daemon.py'), goa_daemon, join_paths(get_option('sysconfdir'), 'goa.conf')],
+    # It writes that file, which the other tests' goa-daemons read too.
+    is_parallel: false,
+    timeout: 120,
+  )
+
+  # The provider's dialog, on an X server of its own: skipped without xvfb-run.
+  test_tuta_dialog = executable(
+    'test-tuta-dialog',
+    files('test-tuta-dialog.c'),
+    include_directories: common_incs,
+    dependencies: [libgoa_backend_dep, libadwaita_dep],
+    c_args: [
+      '-DGOA_API_IS_SUBJECT_TO_CHANGE',
+      '-DGOA_BACKEND_API_IS_SUBJECT_TO_CHANGE',
+      '-DGOA_BACKEND_COMPILATION',
+    ],
+    install: false,
+  )
+  test(
+    'tuta-dialog',
+    python3,
+    args: [files('test-tuta-daemon.py'), goa_daemon, join_paths(get_option('sysconfdir'), 'goa.conf'),
+           test_tuta_dialog],
+    is_parallel: false,
+    timeout: 240,
+  )
+endif
+
 # The caller filter on a private bus, with a fake /proc. It needs dbus-daemon.
 test_caller_filter = executable(
   'test-caller-filter',

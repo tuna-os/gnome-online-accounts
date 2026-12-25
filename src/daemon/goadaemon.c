@@ -1414,6 +1414,16 @@ remove_account_cb (GObject *source_object, GAsyncResult *res, gpointer user_data
                  error->message,
                  g_quark_to_string (error->domain),
                  error->code);
+#ifdef GOA_TUTA_ENABLED
+      /* A Tuta session that was not closed would stay open with its
+       * credentials gone: keep the account, so removing it can be retried.
+       */
+      if (g_str_equal (goa_provider_get_provider_type (provider), GOA_TUTA_NAME))
+        {
+          g_dbus_method_invocation_take_error (invocation, error);
+          goto out;
+        }
+#endif
       g_error_free (error);
     }
 

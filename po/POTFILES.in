@@ -10,6 +10,7 @@ src/goabackend/goafedoraprovider.c
 src/goabackend/goagoogleprovider.c
 src/goabackend/goaicloud.c
 src/goabackend/goaicloudprovider.c
+src/goabackend/goatutaprovider.c
 src/goabackend/goaimapauthlogin.c
 src/goabackend/goaimapsmtpprovider.c
 src/goabackend/goakerberosprovider.c
