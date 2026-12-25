@@ -226,6 +226,21 @@ test_plan_icloud (void)
 }
 
 static void
+test_plan_tuta (void)
+{
+  GoaDiscovery found = everything;
+
+  /* Tuta takes the mail services, found or not. */
+  found.provider = "tuta";
+  assert_plan (&found,
+               "matrix=matrix.example.org,auth.example.org;"
+               "tuta=app.tuta.com;"
+               "owncloud=cloud.example.org;");
+  found = (GoaDiscovery) { .address = ADDRESS, .provider = "tuta" };
+  assert_plan (&found, "tuta=app.tuta.com;");
+}
+
+static void
 test_nothing_before_confirmation (void)
 {
   g_autoptr(GoaAccountGroup) group = goa_account_group_new (&everything);
@@ -417,6 +432,7 @@ main (int argc, char **argv)
 
   g_test_add_func ("/account-group/plan", test_plan);
   g_test_add_func ("/account-group/plan-icloud", test_plan_icloud);
+  g_test_add_func ("/account-group/plan-tuta", test_plan_tuta);
   g_test_add_func ("/account-group/nothing-before-confirmation", test_nothing_before_confirmation);
   g_test_add_func ("/account-group/create", test_create);
   g_test_add_data_func ("/account-group/failed-member", GINT_TO_POINTER (G_IO_ERROR_FAILED),

@@ -1115,6 +1115,22 @@ is_icloud (const char *domain)
 }
 #endif
 
+#ifdef GOA_TUTA_ENABLED
+/* ---------------------------------------------------------------------------------------------------- */
+/* Tuta */
+
+/* Whether @domain is one of Tuta's mail domains, the official client's
+ * TUTA_MAIL_ADDRESS_DOMAINS. A custom Tuta domain is not recognised.
+ */
+static gboolean
+is_tuta (const char *domain)
+{
+  const char *tuta[] = { "tuta.com", "tutanota.com", "tutanota.de", "tutamail.com", "tuta.io", "keemail.me", NULL };
+
+  return g_strv_contains (tuta, domain);
+}
+#endif
+
 /* ---------------------------------------------------------------------------------------------------- */
 /* Microsoft */
 
@@ -1287,6 +1303,11 @@ goa_discover (SoupSession   *session,
 #ifdef GOA_ICLOUD_ENABLED
   if (is_icloud (discovery->domain))
     discovery->provider = GOA_ICLOUD_NAME;
+  else
+#endif
+#ifdef GOA_TUTA_ENABLED
+  if (is_tuta (discovery->domain))
+    discovery->provider = GOA_TUTA_NAME;
   else
 #endif
   if (is_microsoft (resolver, discovery->domain, cancellable))

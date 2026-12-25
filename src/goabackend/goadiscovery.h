@@ -76,10 +76,10 @@ typedef struct
   char               *domain;        /* ASCII, lower case */
 
   /* The type of the GOA provider that hosts this address, or NULL.
-   * "icloud" is for Apple's mail domains only, and only when that provider
-   * is built. "ms_graph" is for Microsoft's domains, and for a company's by
-   * its MX record, which is as untrusted as the rest. It only picks the
-   * provider, whose sign-in server is fixed.
+   * "icloud" is for Apple's mail domains only and "tuta" for Tuta's, each
+   * only when that provider is built. "ms_graph" is for Microsoft's domains,
+   * and for a company's by its MX record, which is as untrusted as the rest.
+   * It only picks the provider, whose sign-in server is fixed.
    */
   const char         *provider;      /* nullable, static */
 

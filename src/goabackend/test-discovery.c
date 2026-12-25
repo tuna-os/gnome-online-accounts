@@ -1668,6 +1668,43 @@ test_icloud_others (Fixture       *f,
   assert_provider (f, "alice@example.org", NULL);
 }
 
+/* Tuta's domains need no DNS. A build without the Tuta provider names none. */
+static void
+test_tuta_addresses (Fixture       *f,
+                     gconstpointer  data)
+{
+#ifdef GOA_TUTA_ENABLED
+  const char *provider = "tuta";
+#else
+  const char *provider = NULL;
+#endif
+
+  f->resolver->broken = TRUE;
+  assert_provider (f, "alice@tuta.com", provider);
+  assert_provider (f, "alice@tutanota.com", provider);
+  assert_provider (f, "alice@tutanota.de", provider);
+  assert_provider (f, "alice@tutamail.com", provider);
+  assert_provider (f, "alice@tuta.io", provider);
+  assert_provider (f, "alice@keemail.me", provider);
+  assert_provider (f, "alice@Tuta.COM", provider);
+  assert_provider (f, "alice@KeeMail.me.", provider);
+  assert_provider (f, "alice@TUTANOTA.de.", provider);
+}
+
+static void
+test_tuta_others (Fixture       *f,
+                  gconstpointer  data)
+{
+  assert_provider (f, "alice@nottuta.com", NULL);
+  assert_provider (f, "alice@tuta.com.example.org", NULL);
+  assert_provider (f, "alice@mail.tutanota.de", NULL);
+  assert_provider (f, "alice@tuta.de", NULL);
+
+  /* A custom Tuta domain is not routed. */
+  add_mx (f, "example.org", 10, "mail.tutanota.de");
+  assert_provider (f, "alice@example.org", NULL);
+}
+
 /* The certificate has broken.org but not *.broken.org. */
 static void
 test_bad_certificate (Fixture       *f,
@@ -1736,6 +1773,8 @@ main (int    argc,
   ADD ("microsoft/others", test_microsoft_others);
   ADD ("icloud/addresses", test_icloud_addresses);
   ADD ("icloud/others", test_icloud_others);
+  ADD ("tuta/addresses", test_tuta_addresses);
+  ADD ("tuta/others", test_tuta_others);
   g_test_add_func ("/discovery/pacc/old-tls", test_pacc_old_tls);
   ADD ("pacc/old-tls/subprocess", test_pacc_old_tls_subprocess);
   ADD ("autoconfig/host", test_autoconfig);

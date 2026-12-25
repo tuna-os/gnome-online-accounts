@@ -98,6 +98,14 @@ goa_account_group_new (const GoaDiscovery *discovery)
       add_url_host (hosts, GOA_ICLOUD_CARDDAV_URI);
       add_member (self, "icloud", hosts);
     }
+  else if (g_strcmp0 (discovery->provider, GOA_TUTA_NAME) == 0)
+    {
+      GPtrArray *hosts = g_ptr_array_new ();
+
+      /* The only server a Tuta account signs in to: TUTA_URL of the SDK. */
+      add_host (hosts, "app.tuta.com");
+      add_member (self, GOA_TUTA_NAME, hosts);
+    }
   else if (mail != NULL && mail->imap != NULL && mail->smtp != NULL && mail->issuer != NULL)
     {
       const GoaDiscoveryDav *davs[] = { discovery->calendar, discovery->contacts };
