@@ -219,6 +219,11 @@ config_h.set_quoted('GOA_MAIL_OAUTH_NAME', 'mail_oauth')
 enable_mail_oauth = get_option('mail_oauth')
 config_h.set('GOA_MAIL_OAUTH_ENABLED', enable_mail_oauth)
 
+# iCloud
+config_h.set_quoted('GOA_ICLOUD_NAME', 'icloud')
+enable_icloud = get_option('icloud')
+config_h.set('GOA_ICLOUD_ENABLED', enable_icloud)
+
 # Microsoft Graph API account
 config_h.set_quoted('GOA_MS_GRAPH_NAME', 'ms_graph')
 
@@ -297,6 +302,7 @@ summary({
     'Microsoft 365': enable_ms_graph,
     'Matrix': enable_matrix,
     'Mail (OAuth)': enable_mail_oauth,
+    'iCloud': enable_icloud,
   },
   bool_yn: true,
   section: 'Providers',

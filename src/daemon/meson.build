@@ -52,6 +52,15 @@ if enable_mail_oauth and python3.found()
   )
 endif
 
+if enable_icloud and python3.found()
+  test(
+    'icloud-daemon',
+    python3,
+    args: [files('test-icloud-daemon.py'), goa_daemon],
+    timeout: 120,
+  )
+endif
+
 # The caller filter on a private bus, with a fake /proc. It needs dbus-daemon.
 test_caller_filter = executable(
   'test-caller-filter',

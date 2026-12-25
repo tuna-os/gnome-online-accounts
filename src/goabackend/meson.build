@@ -104,6 +104,10 @@ if enable_mail_oauth
   libgoa_backend_sources += files('goamailoauth.c', 'goamailoauthprovider.c')
 endif
 
+if enable_icloud
+  libgoa_backend_sources += files('goaicloud.c', 'goaicloudprovider.c')
+endif
+
 libgoa_backend = shared_library(
   goa_backend_api_name,
   libgoa_backend_sources,
@@ -146,6 +150,18 @@ test_mail_oauth = executable(
   install: false,
 )
 test('mail-oauth', test_mail_oauth, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
+
+# The iCloud provider's addresses and password check, against a fake CalDAV
+# server. Built whether or not the provider is.
+test_icloud = executable(
+  'test-icloud',
+  files('test-icloud.c', 'goaicloud.c'),
+  include_directories: incs,
+  dependencies: [libgoa_dep, gio_dep, libsoup_dep],
+  c_args: cflags,
+  install: false,
+)
+test('icloud', test_icloud, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
 # Discovery from one address, against a fake resolver and fake https servers.
 test_discovery = executable(
