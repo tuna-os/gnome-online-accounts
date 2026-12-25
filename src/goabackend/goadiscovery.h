@@ -75,6 +75,13 @@ typedef struct
   char               *address;
   char               *domain;        /* ASCII, lower case */
 
+  /* The type of the GOA provider that hosts this address, or NULL: only
+   * Microsoft's "ms_graph" is known. A company's comes from its MX record,
+   * which is as untrusted as the rest. It only picks the provider, whose
+   * sign-in server is fixed.
+   */
+  const char         *provider;      /* nullable, static */
+
   GoaDiscoveryMatrix *matrix;        /* nullable: not found */
   GoaDiscoveryMail   *mail;          /* nullable: not found */
   GoaDiscoveryDav    *calendar;      /* nullable: not found */

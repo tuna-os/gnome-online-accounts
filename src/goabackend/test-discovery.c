@@ -64,6 +64,7 @@ struct _FakeResolver
   GResolver parent_instance;
   GHashTable *srv;       /* "_imaps._tcp.example.org" -> GList of GSrvTarget */
   GHashTable *txt;       /* name -> GList of GVariant (as) */
+  GHashTable *mx;        /* name -> GList of GVariant (qs) */
   gboolean broken;       /* every lookup fails, as when DNS is down */
   gboolean asked_srv;
 };
@@ -108,9 +109,10 @@ fake_resolver_lookup_records (GResolver            *resolver,
                               GError              **error)
 {
   FakeResolver *self = FAKE_RESOLVER (resolver);
-  GList *records = g_hash_table_lookup (self->txt, rrname);
+  GList *records;
 
-  g_assert_cmpint (record_type, ==, G_RESOLVER_RECORD_TXT);
+  g_assert_true (record_type == G_RESOLVER_RECORD_TXT || record_type == G_RESOLVER_RECORD_MX);
+  records = g_hash_table_lookup (record_type == G_RESOLVER_RECORD_MX ? self->mx : self->txt, rrname);
   if (fake_resolver_fails (self, records != NULL, rrname, error))
     return NULL;
   return g_list_copy_deep (records, (GCopyFunc) (void *) g_variant_ref, NULL);
@@ -177,6 +179,11 @@ fake_resolver_finalize (GObject *object)
     g_list_free_full (list, (GDestroyNotify) g_variant_unref);
   g_hash_table_unref (self->txt);
 
+  g_hash_table_iter_init (&iter, self->mx);
+  while (g_hash_table_iter_next (&iter, NULL, &list))
+    g_list_free_full (list, (GDestroyNotify) g_variant_unref);
+  g_hash_table_unref (self->mx);
+
   G_OBJECT_CLASS (fake_resolver_parent_class)->finalize (object);
 }
 
@@ -200,6 +207,7 @@ fake_resolver_init (FakeResolver *self)
 {
   self->srv = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
   self->txt = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  self->mx = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
@@ -1544,6 +1552,87 @@ test_failures_are_separate (Fixture       *f,
   }
 }
 
+static void
+add_mx (Fixture    *f,
+        const char *domain,
+        guint16     preference,
+        const char *exchange)
+{
+  GList *records = g_hash_table_lookup (f->resolver->mx, domain);
+
+  records = g_list_append (records, g_variant_ref_sink (g_variant_new ("(qs)", preference, exchange)));
+  g_hash_table_insert (f->resolver->mx, g_strdup (domain), records);
+}
+
+static void
+assert_provider (Fixture    *f,
+                 const char *address,
+                 const char *provider)
+{
+  g_autoptr(GoaDiscovery) discovery = discover (f, address);
+
+  g_assert_cmpstr (discovery->provider, ==, provider);
+}
+
+/* Microsoft's own domains need no DNS. */
+static void
+test_microsoft_personal (Fixture       *f,
+                         gconstpointer  data)
+{
+  f->resolver->broken = TRUE;
+  assert_provider (f, "alice@outlook.com", "ms_graph");
+  assert_provider (f, "alice@HotMail.com", "ms_graph");
+  assert_provider (f, "alice@live.com.", "ms_graph");
+}
+
+static void
+test_microsoft_company (Fixture       *f,
+                        gconstpointer  data)
+{
+  add_mx (f, "example.org", 10, "Example-ORG.mail.protection.outlook.com.");
+  assert_provider (f, "alice@example.org", "ms_graph");
+}
+
+/* The order of the answer says nothing: the preference does. */
+static void
+test_microsoft_preference (Fixture       *f,
+                           gconstpointer  data)
+{
+  add_mx (f, "example.org", 20, "example-org.mail.protection.outlook.com");
+  add_mx (f, "example.org", 10, "mx.example.org");
+  assert_provider (f, "alice@example.org", NULL);
+
+  add_mx (f, "broken.org", 20, "mx.broken.org");
+  add_mx (f, "broken.org", 10, "broken-org.mail.protection.outlook.com");
+  assert_provider (f, "bob@broken.org", "ms_graph");
+}
+
+static void
+test_microsoft_others (Fixture       *f,
+                       gconstpointer  data)
+{
+  const char *hosts[] = {
+    "mx.example.org",
+    "evilmail.protection.outlook.com",
+    "mail.protection.outlook.com.example.net",
+    "example-org.mail.protection.outlook.co",
+    "protection.outlook.com",
+    "outlook.com",
+    "",
+  };
+
+  assert_provider (f, "alice@example.org", NULL);
+  assert_provider (f, "alice@outlook.com.example.org", NULL);
+  assert_provider (f, "alice@notoutlook.com", NULL);
+  for (gsize i = 0; i < G_N_ELEMENTS (hosts); i++)
+    {
+      g_list_free_full (g_hash_table_lookup (f->resolver->mx, "example.org"), (GDestroyNotify) g_variant_unref);
+      g_hash_table_remove (f->resolver->mx, "example.org");
+      add_mx (f, "example.org", 10, hosts[i]);
+      assert_provider (f, "alice@example.org", NULL);
+    }
+}
+
 /* The certificate has broken.org but not *.broken.org. */
 static void
 test_bad_certificate (Fixture       *f,
@@ -1606,6 +1695,10 @@ main (int    argc,
   ADD ("redirects", test_redirects);
   ADD ("pacc/digest", test_pacc_digest);
   ADD ("pacc/refusals", test_pacc_refusals);
+  ADD ("microsoft/personal", test_microsoft_personal);
+  ADD ("microsoft/company", test_microsoft_company);
+  ADD ("microsoft/preference", test_microsoft_preference);
+  ADD ("microsoft/others", test_microsoft_others);
   g_test_add_func ("/discovery/pacc/old-tls", test_pacc_old_tls);
   ADD ("pacc/old-tls/subprocess", test_pacc_old_tls_subprocess);
   ADD ("autoconfig/host", test_autoconfig);

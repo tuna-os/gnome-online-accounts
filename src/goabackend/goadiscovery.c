@@ -1100,6 +1100,53 @@ discover_srv (GoaDiscovery *discovery,
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
+/* Microsoft */
+
+/* Whether Microsoft hosts the mail of @domain: one of its own consumer
+ * domains, or a company's whose preferred MX host is Exchange Online's.
+ */
+static gboolean
+is_microsoft (GResolver    *resolver,
+              const char   *domain,
+              GCancellable *cancellable)
+{
+  const char *personal[] = { "outlook.com", "hotmail.com", "live.com", NULL };
+  g_autoptr(GError) error = NULL;
+  guint16 best = G_MAXUINT16;
+  gboolean found = FALSE;
+  GList *records;
+
+  if (g_strv_contains (personal, domain))
+    return TRUE;
+
+  records = g_resolver_lookup_records (resolver, domain, G_RESOLVER_RECORD_MX, cancellable, &error);
+  if (error != NULL)
+    g_debug ("No MX record for %s: %s", domain, error->message);
+
+  for (GList *l = records; l != NULL; l = l->next)
+    {
+      g_autofree char *host = NULL;
+      const char *exchange;
+      guint16 preference;
+      gboolean microsoft;
+
+      g_variant_get (l->data, "(q&s)", &preference, &exchange);
+      host = normalize_host (exchange);
+      microsoft = host != NULL && host_is_under (host, "mail.protection.outlook.com");
+
+      /* The lowest number is preferred; a backup MX does not count. */
+      if (preference < best)
+        found = microsoft;
+      else if (preference == best)
+        found = found || microsoft;
+      best = MIN (best, preference);
+    }
+  free_records (records);
+
+  return found;
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
 
 /* Each source fills in the services that the ones before it did not name. */
 static void
@@ -1221,6 +1268,8 @@ goa_discover (SoupSession   *session,
   note_error (discovery, GOA_DISCOVERY_SERVICE_MATRIX, matrix_error);
   discover_groupware (discovery, session, resolver, cancellable);
   discover_nextcloud (discovery, session, cancellable);
+  if (is_microsoft (resolver, discovery->domain, cancellable))
+    discovery->provider = GOA_MS_GRAPH_NAME;
 
   if (g_cancellable_set_error_if_cancelled (cancellable, error))
     return NULL;
