@@ -27,6 +27,7 @@
 
 #include <glib/gi18n-lib.h>
 
+#include "goaaccountpreset.h"
 #include "goamailoauth.h"
 #include "goaobjectskeletonutils.h"
 #include "goaprovider.h"
@@ -746,6 +747,7 @@ typedef struct
   GtkWidget *smtp_host;
   GtkWidget *caldav_uri;
   GtkWidget *carddav_uri;
+  GoaAccountPreset *preset; /* an account group's, else NULL */
 } AccountData;
 
 static void
@@ -758,24 +760,19 @@ account_data_free (gpointer user_data)
   g_clear_object (&data->dialog);
   g_clear_object (&data->client);
   g_clear_object (&data->object);
+  goa_account_preset_free (data->preset);
   g_free (data);
-}
-
-static char *
-dup_entry_text (GtkWidget *entry)
-{
-  return g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (entry))));
 }
 
 /* FALSE when there is text and it is not an address to use. No text is no
  * address.
  */
 static gboolean
-read_dav_entry (GtkWidget   *entry,
-                const char  *issuer,
-                char       **out_uri)
+read_dav (const char  *input,
+          const char  *issuer,
+          char       **out_uri)
 {
-  g_autofree char *text = dup_entry_text (entry);
+  g_autofree char *text = g_strstrip (g_strdup (input != NULL ? input : ""));
 
   if (*text == '\0')
     return TRUE;
@@ -784,14 +781,19 @@ read_dav_entry (GtkWidget   *entry,
   return *out_uri != NULL;
 }
 
-/* What the person typed, or NULL when it cannot be right. */
+/* The sign-in for these values, or NULL when they cannot be right. */
 static SignIn *
-sign_in_new_from_entries (AccountData *data)
+sign_in_new (const char *address_input,
+             const char *issuer_input,
+             const char *imap_input,
+             const char *smtp_input,
+             const char *caldav_input,
+             const char *carddav_input)
 {
-  g_autofree char *address = dup_entry_text (data->address);
-  g_autofree char *issuer = dup_entry_text (data->issuer);
-  g_autofree char *imap_host = goa_mail_oauth_host_from_input (gtk_editable_get_text (GTK_EDITABLE (data->imap_host)), NULL);
-  g_autofree char *smtp_host = goa_mail_oauth_host_from_input (gtk_editable_get_text (GTK_EDITABLE (data->smtp_host)), NULL);
+  g_autofree char *address = g_strstrip (g_strdup (address_input != NULL ? address_input : ""));
+  g_autofree char *issuer = g_strstrip (g_strdup (issuer_input != NULL ? issuer_input : ""));
+  g_autofree char *imap_host = goa_mail_oauth_host_from_input (imap_input, NULL);
+  g_autofree char *smtp_host = goa_mail_oauth_host_from_input (smtp_input, NULL);
   g_autofree char *caldav_uri = NULL;
   g_autofree char *carddav_uri = NULL;
   SignIn *sign_in;
@@ -799,8 +801,8 @@ sign_in_new_from_entries (AccountData *data)
   if (!goa_utils_parse_email_address (address, NULL, NULL)
       || !goa_mail_oauth_endpoint_is_safe (issuer, issuer)
       || imap_host == NULL || smtp_host == NULL
-      || !read_dav_entry (data->caldav_uri, issuer, &caldav_uri)
-      || !read_dav_entry (data->carddav_uri, issuer, &carddav_uri))
+      || !read_dav (caldav_input, issuer, &caldav_uri)
+      || !read_dav (carddav_input, issuer, &carddav_uri))
     return NULL;
 
   sign_in = g_new0 (SignIn, 1);
@@ -811,6 +813,17 @@ sign_in_new_from_entries (AccountData *data)
   sign_in->caldav_uri = g_steal_pointer (&caldav_uri);
   sign_in->carddav_uri = g_steal_pointer (&carddav_uri);
   return sign_in;
+}
+
+static SignIn *
+sign_in_new_from_entries (AccountData *data)
+{
+  return sign_in_new (gtk_editable_get_text (GTK_EDITABLE (data->address)),
+                      gtk_editable_get_text (GTK_EDITABLE (data->issuer)),
+                      gtk_editable_get_text (GTK_EDITABLE (data->imap_host)),
+                      gtk_editable_get_text (GTK_EDITABLE (data->smtp_host)),
+                      gtk_editable_get_text (GTK_EDITABLE (data->caldav_uri)),
+                      gtk_editable_get_text (GTK_EDITABLE (data->carddav_uri)));
 }
 
 static void
@@ -877,6 +890,19 @@ create_account_details_ui (AccountData *data)
       return;
     }
 
+  if (data->preset != NULL)
+    {
+      /* The hosts the person confirmed. */
+      fill_entry (data->address, data->preset->address);
+      fill_entry (data->issuer, data->preset->issuer);
+      fill_entry (data->imap_host, data->preset->imap_host);
+      fill_entry (data->smtp_host, data->preset->smtp_host);
+      fill_entry (data->caldav_uri, data->preset->caldav_uri);
+      fill_entry (data->carddav_uri, data->preset->carddav_uri);
+      on_entry_changed (NULL, data);
+      return;
+    }
+
   g_signal_connect (data->address, "changed", G_CALLBACK (on_entry_changed), data);
   g_signal_connect (data->issuer, "changed", G_CALLBACK (on_entry_changed), data);
   g_signal_connect (data->imap_host, "changed", G_CALLBACK (on_entry_changed), data);
@@ -892,7 +918,8 @@ revocation_endpoint_or_empty (const GoaMailOAuthServer *server)
 }
 
 static GVariant *
-build_details (SignIn *sign_in)
+build_details (SignIn                 *sign_in,
+               const GoaAccountPreset *preset)
 {
   GVariantBuilder details;
 
@@ -911,6 +938,7 @@ build_details (SignIn *sign_in)
   if (sign_in->carddav_uri != NULL)
     g_variant_builder_add (&details, "{ss}", "CardDavUri", sign_in->carddav_uri);
   g_variant_builder_add (&details, "{ss}", "ContactsEnabled", sign_in->carddav_uri != NULL ? "true" : "false");
+  goa_account_preset_add_details (preset, &details);
   return g_variant_builder_end (&details);
 }
 
@@ -961,7 +989,12 @@ add_account_sign_in_cb (GObject      *source,
 
   if (!g_task_propagate_boolean (G_TASK (result), &error))
     {
-      if (goa_provider_dialog_get_state (data->dialog) != GOA_DIALOG_DONE)
+      if (goa_provider_dialog_get_state (data->dialog) == GOA_DIALOG_DONE)
+        return;
+      /* Nothing in a preset's dialog can be changed to try again. */
+      if (data->preset != NULL)
+        goa_provider_task_return_error (task, g_steal_pointer (&error));
+      else
         goa_provider_dialog_report_error (data->dialog, error);
       return;
     }
@@ -971,7 +1004,7 @@ add_account_sign_in_cb (GObject      *source,
                                 sign_in->address,
                                 sign_in->address,
                                 build_credentials (sign_in->tokens),
-                                build_details (sign_in),
+                                build_details (sign_in, data->preset),
                                 data->cancellable,
                                 (GAsyncReadyCallback) add_account_credentials_cb,
                                 g_object_ref (task));
@@ -1014,11 +1047,31 @@ add_account (GoaProvider         *provider,
              gpointer             user_data)
 {
   g_autoptr(GTask) task = NULL;
-  AccountData *data = g_new0 (AccountData, 1);
+  g_autoptr(GoaAccountPreset) preset = goa_account_preset_take (G_OBJECT (provider));
+  AccountData *data;
 
+  if (preset != NULL)
+    {
+      /* Values the dialog would refuse would leave it with nothing to do. */
+      SignIn *sign_in = sign_in_new (preset->address, preset->issuer, preset->imap_host,
+                                     preset->smtp_host, preset->caldav_uri, preset->carddav_uri);
+
+      if (sign_in == NULL)
+        {
+          g_task_report_new_error (provider, callback, user_data, add_account,
+                                   G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                                   _("The mail settings found for %s cannot be used"),
+                                   preset->address);
+          return;
+        }
+      sign_in_free (sign_in);
+    }
+
+  data = g_new0 (AccountData, 1);
   data->dialog = g_object_ref (goa_provider_dialog_new (provider, client, parent));
   data->client = g_object_ref (client);
   data->cancellable = g_cancellable_new ();
+  data->preset = g_steal_pointer (&preset);
 
   task = g_task_new (provider, cancellable, callback, user_data);
   g_task_set_check_cancellable (task, FALSE);

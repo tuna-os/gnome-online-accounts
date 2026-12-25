@@ -3,6 +3,9 @@ libgoa_backend_headers_built = []
 libgoa_backend_sources = files(
   'goaauthflowbutton.c',
   'goaoauth2provider.c',
+  'goaaccountgroup.c',
+  'goaaccountgroupadd.c',
+  'goaaccountpreset.c',
   'goabackendinit.c',
   'goadavclient.c',
   'goadavconfig.c',
@@ -178,8 +181,7 @@ test_discovery = executable(
 )
 test('discovery', test_discovery, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
 
-# The account group's logic, against fake add and remove functions. No
-# dialog uses it yet, so only its test builds it.
+# The account group's logic, against fake add and remove functions.
 test_account_group = executable(
   'test-account-group',
   files('test-account-group.c', 'goaaccountgroup.c'),
@@ -189,6 +191,42 @@ test_account_group = executable(
   install: false,
 )
 test('account-group', test_account_group, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
+
+# The presets of the group's add flows, with fake providers in place of the
+# real ones, so no display.
+test_account_preset = executable(
+  'test-account-preset',
+  files('test-account-preset.c', 'goaaccountgroup.c', 'goaaccountgroupadd.c',
+        'goaaccountpreset.c', 'goamatrixauth.c'),
+  include_directories: incs,
+  dependencies: [libgoa_dep, gtk_dep, gio_dep, json_glib_dep, libsoup_dep],
+  c_args: cflags,
+  install: false,
+)
+test('account-preset', test_account_preset, env: ['G_DEBUG=fatal-warnings'], timeout: 120)
+
+# The real providers' add flows with a preset, their dialogs driven on an X
+# server of their own against fake servers. Skipped without a display or
+# dbus-daemon.
+if enable_mail_oauth and enable_ms_graph
+  test_preset_dialog = executable(
+    'test-preset-dialog',
+    files('test-preset-dialog.c'),
+    include_directories: incs,
+    dependencies: [libgoa_backend_dep, libadwaita_dep, libsoup_dep, json_glib_dep],
+    c_args: cflags,
+    export_dynamic: true,
+    install: false,
+  )
+  xvfb_run = find_program('xvfb-run', required: false)
+  preset_dialog_env = ['GTK_A11Y=none', 'GSK_RENDERER=cairo']
+  if xvfb_run.found()
+    test('preset-dialog', xvfb_run, args: ['-a', test_preset_dialog], env: preset_dialog_env,
+         is_parallel: false, timeout: 240)
+  else
+    test('preset-dialog', test_preset_dialog, env: preset_dialog_env, is_parallel: false, timeout: 240)
+  endif
+endif
 
 # The client of the unofficial Tuta SDK's helper, against a fake helper. It is
 # built whether or not the provider is.

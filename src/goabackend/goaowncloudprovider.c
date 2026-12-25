@@ -26,6 +26,7 @@
 
 #include "goaauthflowbutton.h"
 #include "goaoauth2provider-priv.h"
+#include "goaaccountpreset.h"
 #include "goaprovider.h"
 #include "goaproviderdialog.h"
 #include "goasouplogger.h"
@@ -706,6 +707,8 @@ typedef struct
   GtkWidget *discovery_status;
   GtkWidget *discovery_spinner;
   unsigned int discovery_id;
+  GoaAccountPreset *preset; /* an account group's, else NULL */
+  GTask *task;              /* unowned; set with a preset */
 } AddAccountData;
 
 static void
@@ -721,6 +724,7 @@ add_account_data_free (gpointer user_data)
   g_cancellable_cancel (data->discover);
   g_clear_object (&data->discover);
   g_clear_handle_id (&data->discovery_id, g_source_remove);
+  goa_account_preset_free (data->preset);
   g_free (data);
 }
 
@@ -751,6 +755,19 @@ loginflow2_query_cb (GObject      *unused,
   else if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
     {
       g_debug ("%s(): %s", G_STRFUNC, error->message);
+
+      /* The server field starts a new query when it changes, which a
+       * preset's cannot. A certificate error ends the flow too.
+       */
+      if (data->preset != NULL)
+        {
+          /* Closing the dialog drops the reference that the task had. */
+          g_autoptr(GTask) task = g_object_ref (data->task);
+
+          if (goa_provider_dialog_get_state (data->dialog) != GOA_DIALOG_DONE)
+            goa_provider_task_return_error (task, g_steal_pointer (&error));
+          return;
+        }
 
       goa_provider_dialog_set_state (data->dialog, GOA_DIALOG_IDLE);
       gtk_widget_set_visible (data->discovery_status, FALSE);
@@ -918,6 +935,12 @@ create_account_details_ui (GoaProvider    *provider,
       gtk_editable_set_text (GTK_EDITABLE (data->uri), server);
       gtk_editable_set_editable (GTK_EDITABLE (data->uri), FALSE);
     }
+  else if (data->preset != NULL)
+    {
+      /* The server the person confirmed. "changed" starts the query. */
+      gtk_editable_set_text (GTK_EDITABLE (data->uri), data->preset->server);
+      gtk_editable_set_editable (GTK_EDITABLE (data->uri), FALSE);
+    }
 }
 
 
@@ -1014,6 +1037,7 @@ add_account_loginflow2_cb (GObject      *unused,
   g_variant_builder_add (&details, "{ss}", "ContactsEnabled", "true");
   g_variant_builder_add (&details, "{ss}", "CardDavUri", dav_uri);
   g_variant_builder_add (&details, "{ss}", "AcceptSslErrors", "false");
+  goa_account_preset_add_details (data->preset, &details);
 
   goa_manager_call_add_account (goa_client_get_manager (data->client),
                                 goa_provider_get_provider_type (provider),
@@ -1073,11 +1097,14 @@ add_account (GoaProvider         *provider,
   data->dialog = goa_provider_dialog_new (provider, client, parent);
   data->client = g_object_ref (client);
   data->cancellable = g_cancellable_new ();
+  data->preset = goa_account_preset_take (G_OBJECT (provider));
 
   task = g_task_new (provider, cancellable, callback, user_data);
   g_task_set_check_cancellable (task, FALSE);
   g_task_set_source_tag (task, add_account);
   g_task_set_task_data (task, data, add_account_data_free);
+  if (data->preset != NULL)
+    data->task = task;
 
   create_account_details_ui (provider, data, TRUE);
   g_signal_connect_object (data->dialog,

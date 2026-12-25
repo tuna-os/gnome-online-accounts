@@ -25,6 +25,7 @@
 #include <json-glib/json-glib.h>
 
 #include "goaauthflowbutton.h"
+#include "goaaccountpreset.h"
 #include "goaprovider.h"
 #include "goaproviderdialog.h"
 #include "goaprovider-priv.h"
@@ -627,6 +628,10 @@ add_account (GoaProvider         *provider,
   data = g_new0 (AccountData, 1);
   data->dialog = goa_provider_dialog_new_full (provider, client, parent, 480, 460);
   data->client = g_object_ref (client);
+  g_object_set_data_full (G_OBJECT (data->dialog),
+                          "goa-account-preset",
+                          goa_account_preset_take (G_OBJECT (provider)),
+                          (GDestroyNotify) goa_account_preset_free);
 
   task = g_task_new (provider, cancellable, callback, user_data);
   g_task_set_check_cancellable (task, FALSE);
