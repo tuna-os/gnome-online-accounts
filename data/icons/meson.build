@@ -13,6 +13,11 @@ if enable_goabackend
     'goa-account-ms365.svg',
     'goa-account-owncloud.svg',
   ]
+  if enable_matrix
+    icon_scalable_data += [
+      'goa-account-matrix.svg',
+    ]
+  endif
   icon_symbolic_data += [
     'goa-account-symbolic.svg',
     'goa-account-exchange-symbolic.svg',
