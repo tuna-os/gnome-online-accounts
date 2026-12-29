@@ -872,7 +872,7 @@ struct _GoaMatrixLoopback
 static const char RESPONSE_HTML[] =
   "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
   "<title>Signed in</title></head><body style=\"font-family:sans-serif\">"
-  "<h1>%s</h1><p>%s</p></body></html>";
+  "<h1>%s</h1><p>%s</p>%s</body></html>";
 
 static void
 loopback_callback (SoupServer        *server,
@@ -915,10 +915,12 @@ loopback_callback (SoupServer        *server,
 
   if (accepted)
     html = g_strdup_printf (RESPONSE_HTML, "You are signed in",
-                            "You can close this window and return to Settings.");
+                            "You can close this window and return to Settings.",
+                            "<script>window.close();</script>");
   else
     html = g_strdup_printf (RESPONSE_HTML, "Sign-in did not finish",
-                            "Return to Settings to try again.");
+                            "Return to Settings to try again.",
+                            "");
 
   soup_server_message_set_status (msg, SOUP_STATUS_OK, NULL);
   soup_server_message_set_response (msg, "text/html; charset=utf-8", SOUP_MEMORY_COPY,

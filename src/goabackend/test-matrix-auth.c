@@ -439,6 +439,52 @@ test_discover_resolver_error (void)
   g_resolver_set_default (previous);
 }
 
+static void
+test_loopback_closes_window_after_sign_in (void)
+{
+  g_autoptr(SoupSession) session = goa_matrix_session_new ();
+
+  {
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GoaMatrixLoopback) loopback = goa_matrix_loopback_new (&error);
+    g_autofree char *uri = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+    g_autoptr(GBytes) body = NULL;
+    g_autofree char *html = NULL;
+
+    g_assert_no_error (error);
+    goa_matrix_loopback_expect (loopback, "expected", NULL);
+    uri = g_strconcat (goa_matrix_loopback_get_redirect_uri (loopback), "?code=c0de&state=expected", NULL);
+    msg = soup_message_new (SOUP_METHOD_GET, uri);
+    body = soup_session_send_and_read (session, msg, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_cmpuint (soup_message_get_status (msg), ==, 200);
+    html = g_strndup (g_bytes_get_data (body, NULL), g_bytes_get_size (body));
+    g_assert_nonnull (strstr (html, "You are signed in"));
+    g_assert_nonnull (strstr (html, "window.close()"));
+  }
+
+  {
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GoaMatrixLoopback) loopback = goa_matrix_loopback_new (&error);
+    g_autofree char *uri = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+    g_autoptr(GBytes) body = NULL;
+    g_autofree char *html = NULL;
+
+    g_assert_no_error (error);
+    goa_matrix_loopback_expect (loopback, "expected", NULL);
+    uri = g_strconcat (goa_matrix_loopback_get_redirect_uri (loopback), "?error=access_denied&state=expected", NULL);
+    msg = soup_message_new (SOUP_METHOD_GET, uri);
+    body = soup_session_send_and_read (session, msg, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_cmpuint (soup_message_get_status (msg), ==, 200);
+    html = g_strndup (g_bytes_get_data (body, NULL), g_bytes_get_size (body));
+    g_assert_nonnull (strstr (html, "Sign-in did not finish"));
+    g_assert_null (strstr (html, "window.close()"));
+  }
+}
+
 /* ---------------------------------------------------------------------------------------------------- */
 /* Live, against a homeserver */
 
@@ -676,6 +722,7 @@ main (int    argc,
   g_test_add_func ("/matrix/loopback/foreign-state", test_loopback_refuses_a_foreign_state);
   g_test_add_func ("/matrix/loopback/timeout-and-cancel", test_loopback_times_out_and_cancels);
   g_test_add_func ("/matrix/discover/resolver-error", test_discover_resolver_error);
+  g_test_add_func ("/matrix/loopback/closes-window-after-sign-in", test_loopback_closes_window_after_sign_in);
   g_test_add_func ("/matrix/live/sign-in-refresh-revoke", test_live_sign_in_refresh_revoke);
 
   return g_test_run ();
