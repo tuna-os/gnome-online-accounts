@@ -353,6 +353,21 @@ goa_matrix_server_name_from_input (const char  *input,
   return NULL;
 }
 
+static void
+propagate_discovery_error (GError **error,
+                           GError  *local_error)
+{
+  if (g_error_matches (local_error, G_RESOLVER_ERROR, G_RESOLVER_ERROR_NOT_FOUND))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_HOST_NOT_FOUND,
+                           _("Couldn't find that server"));
+      g_error_free (local_error);
+      return;
+    }
+
+  g_propagate_error (error, local_error);
+}
+
 static char *
 base_url_from_well_known (SoupSession   *session,
                           const char    *server_name,
@@ -383,9 +398,11 @@ base_url_from_well_known (SoupSession   *session,
       || (homeserver = json_object_get_object_member (object, "m.homeserver")) == NULL
       || (base = dup_string_member (homeserver, "base_url")) == NULL)
     {
-      if (local_error != NULL && g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      if (local_error != NULL
+          && (g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_CANCELLED)
+              || g_error_matches (local_error, G_RESOLVER_ERROR, G_RESOLVER_ERROR_NOT_FOUND)))
         {
-          g_propagate_error (error, g_steal_pointer (&local_error));
+          propagate_discovery_error (error, g_steal_pointer (&local_error));
           return NULL;
         }
       return g_strdup_printf ("https://%s", server_name);
@@ -423,7 +440,7 @@ fetch_auth_metadata (SoupSession   *session,
       if (local_error != NULL && status == 0)
         {
           /* A transport error: no point trying the unstable path. */
-          g_propagate_error (error, g_steal_pointer (&local_error));
+          propagate_discovery_error (error, g_steal_pointer (&local_error));
           return NULL;
         }
     }
