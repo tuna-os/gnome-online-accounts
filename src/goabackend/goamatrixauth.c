@@ -48,6 +48,8 @@ goa_matrix_tokens_free (GoaMatrixTokens *tokens)
 
   g_free (tokens->access_token);
   g_free (tokens->refresh_token);
+  g_free (tokens->token_type);
+  g_free (tokens->scope);
   g_free (tokens);
 }
 
@@ -215,8 +217,10 @@ set_oauth_error (GError     **error,
   g_autofree char *description = object ? dup_string_member (object, "error_description") : NULL;
   int domain_code = G_IO_ERROR_FAILED;
 
-  /* invalid_grant is the one that means "sign in again". */
-  if (g_strcmp0 (code, "invalid_grant") == 0 || status == 401)
+  /* These mean "sign in again": the grant is gone, or the server forgot the
+   * client, which it may say with a 400 instead of a 401.
+   */
+  if (g_strcmp0 (code, "invalid_grant") == 0 || g_strcmp0 (code, "invalid_client") == 0 || status == 401)
     domain_code = G_IO_ERROR_PERMISSION_DENIED;
 
   g_set_error (error, G_IO_ERROR, domain_code,
@@ -349,6 +353,21 @@ goa_matrix_server_name_from_input (const char  *input,
   return NULL;
 }
 
+static void
+propagate_discovery_error (GError **error,
+                           GError  *local_error)
+{
+  if (g_error_matches (local_error, G_RESOLVER_ERROR, G_RESOLVER_ERROR_NOT_FOUND))
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_HOST_NOT_FOUND,
+                           _("Couldn't find that server"));
+      g_error_free (local_error);
+      return;
+    }
+
+  g_propagate_error (error, local_error);
+}
+
 static char *
 base_url_from_well_known (SoupSession   *session,
                           const char    *server_name,
@@ -379,9 +398,11 @@ base_url_from_well_known (SoupSession   *session,
       || (homeserver = json_object_get_object_member (object, "m.homeserver")) == NULL
       || (base = dup_string_member (homeserver, "base_url")) == NULL)
     {
-      if (local_error != NULL && g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      if (local_error != NULL
+          && (g_error_matches (local_error, G_IO_ERROR, G_IO_ERROR_CANCELLED)
+              || g_error_matches (local_error, G_RESOLVER_ERROR, G_RESOLVER_ERROR_NOT_FOUND)))
         {
-          g_propagate_error (error, g_steal_pointer (&local_error));
+          propagate_discovery_error (error, g_steal_pointer (&local_error));
           return NULL;
         }
       return g_strdup_printf ("https://%s", server_name);
@@ -419,7 +440,7 @@ fetch_auth_metadata (SoupSession   *session,
       if (local_error != NULL && status == 0)
         {
           /* A transport error: no point trying the unstable path. */
-          g_propagate_error (error, g_steal_pointer (&local_error));
+          propagate_discovery_error (error, g_steal_pointer (&local_error));
           return NULL;
         }
     }
@@ -670,6 +691,8 @@ token_request (SoupSession   *session,
   tokens = g_new0 (GoaMatrixTokens, 1);
   tokens->access_token = dup_string_member (response, "access_token");
   tokens->refresh_token = dup_string_member (response, "refresh_token");
+  tokens->token_type = dup_string_member (response, "token_type");
+  tokens->scope = dup_string_member (response, "scope");
   if (json_object_has_member (response, "expires_in"))
     tokens->expires_in = json_object_get_int_member (response, "expires_in");
 
@@ -836,9 +859,12 @@ struct _GoaMatrixLoopback
 
   GMutex        lock;
   GCond         cond;
+  char         *expected_state;   /* nullable: accept any */
+  char         *expected_issuer;  /* nullable: do not check */
   gboolean      received;
   char         *code;
   char         *state;
+  char         *issuer;
   char         *error;
   char         *error_description;
 };
@@ -846,7 +872,7 @@ struct _GoaMatrixLoopback
 static const char RESPONSE_HTML[] =
   "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
   "<title>Signed in</title></head><body style=\"font-family:sans-serif\">"
-  "<h1>%s</h1><p>%s</p></body></html>";
+  "<h1>%s</h1><p>%s</p>%s</body></html>";
 
 static void
 loopback_callback (SoupServer        *server,
@@ -859,7 +885,9 @@ loopback_callback (SoupServer        *server,
   g_autofree char *html = NULL;
   const char *code = query ? g_hash_table_lookup (query, "code") : NULL;
   const char *state = query ? g_hash_table_lookup (query, "state") : NULL;
+  const char *issuer = query ? g_hash_table_lookup (query, "iss") : NULL;
   const char *err = query ? g_hash_table_lookup (query, "error") : NULL;
+  gboolean accepted;
 
   if (soup_server_message_get_method (msg) != SOUP_METHOD_GET)
     {
@@ -868,23 +896,31 @@ loopback_callback (SoupServer        *server,
     }
 
   g_mutex_lock (&self->lock);
-  if (!self->received && (code != NULL || err != NULL))
+  accepted = code != NULL
+             && (self->expected_state == NULL || g_strcmp0 (state, self->expected_state) == 0)
+             && (self->expected_issuer == NULL || g_strcmp0 (issuer, self->expected_issuer) == 0);
+  if (!self->received
+      && (self->expected_state == NULL || g_strcmp0 (state, self->expected_state) == 0)
+      && (code != NULL || err != NULL))
     {
       self->received = TRUE;
       self->code = g_strdup (code);
       self->state = g_strdup (state);
+      self->issuer = g_strdup (issuer);
       self->error = g_strdup (err);
       self->error_description = g_strdup (query ? g_hash_table_lookup (query, "error_description") : NULL);
       g_cond_broadcast (&self->cond);
     }
   g_mutex_unlock (&self->lock);
 
-  if (code != NULL)
+  if (accepted)
     html = g_strdup_printf (RESPONSE_HTML, "You are signed in",
-                            "You can close this window and return to Settings.");
+                            "You can close this window and return to Settings.",
+                            "<script>window.close();</script>");
   else
     html = g_strdup_printf (RESPONSE_HTML, "Sign-in did not finish",
-                            "Return to Settings to try again.");
+                            "Return to Settings to try again.",
+                            "");
 
   soup_server_message_set_status (msg, SOUP_STATUS_OK, NULL);
   soup_server_message_set_response (msg, "text/html; charset=utf-8", SOUP_MEMORY_COPY,
@@ -959,6 +995,41 @@ goa_matrix_loopback_get_registered_uri (GoaMatrixLoopback *self)
   return "http://127.0.0.1/callback";
 }
 
+/* Optional, before the browser opens: ignore every response that does not
+ * carry @state, and tell the person that sign-in did not finish when the
+ * response names another issuer than @issuer. The caller must still check
+ * goa_matrix_loopback_get_response_issuer().
+ */
+void
+goa_matrix_loopback_expect (GoaMatrixLoopback *self,
+                            const char        *state,
+                            const char        *issuer)
+{
+  g_mutex_lock (&self->lock);
+  g_free (self->expected_state);
+  self->expected_state = g_strdup (state);
+  g_free (self->expected_issuer);
+  self->expected_issuer = g_strdup (issuer);
+  g_mutex_unlock (&self->lock);
+}
+
+/* RFC 9207: whether a response arrived, and the iss it carried (NULL when
+ * it had none). It applies to error responses too.
+ */
+gboolean
+goa_matrix_loopback_get_response_issuer (GoaMatrixLoopback  *self,
+                                         char              **out_issuer)
+{
+  gboolean received;
+
+  g_mutex_lock (&self->lock);
+  received = self->received;
+  *out_issuer = g_strdup (self->issuer);
+  g_mutex_unlock (&self->lock);
+
+  return received;
+}
+
 char *
 goa_matrix_loopback_wait (GoaMatrixLoopback  *self,
                           const char         *expected_state,
@@ -1002,6 +1073,13 @@ goa_matrix_loopback_wait (GoaMatrixLoopback  *self,
   return code;
 }
 
+static gboolean
+quit_loop (gpointer user_data)
+{
+  g_main_loop_quit (user_data);
+  return G_SOURCE_REMOVE;
+}
+
 void
 goa_matrix_loopback_free (GoaMatrixLoopback *self)
 {
@@ -1010,8 +1088,13 @@ goa_matrix_loopback_free (GoaMatrixLoopback *self)
 
   if (self->thread != NULL)
     {
-      g_main_loop_quit (self->loop);
-      g_main_context_wakeup (self->context);
+      g_autoptr(GSource) source = g_idle_source_new ();
+
+      /* From inside the loop: g_main_loop_run() forgets a quit that came
+       * before it, and the thread may not have got that far.
+       */
+      g_source_set_callback (source, quit_loop, self->loop, NULL);
+      g_source_attach (source, self->context);
       g_thread_join (self->thread);
     }
 
@@ -1025,6 +1108,9 @@ goa_matrix_loopback_free (GoaMatrixLoopback *self)
   g_free (self->redirect_uri);
   g_free (self->code);
   g_free (self->state);
+  g_free (self->issuer);
+  g_free (self->expected_state);
+  g_free (self->expected_issuer);
   g_free (self->error);
   g_free (self->error_description);
   g_mutex_clear (&self->lock);

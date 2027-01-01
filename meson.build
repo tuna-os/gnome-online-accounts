@@ -32,6 +32,7 @@ goa_libdir = join_paths(goa_prefix, get_option('libdir'))
 goa_libexecdir = join_paths(goa_prefix, get_option('libexecdir'))
 goa_localedir = join_paths(goa_prefix, get_option('localedir'))
 goa_mandir = join_paths(goa_prefix, get_option('mandir'))
+goa_sysconfdir = join_paths(goa_prefix, get_option('sysconfdir'))
 
 goa_pkgdatadir = join_paths(goa_datadir, meson.project_name())
 goa_pkgincludedir = join_paths(goa_includedir, goa_api_name)
@@ -213,6 +214,24 @@ config_h.set_quoted('GOA_MATRIX_NAME', 'matrix')
 enable_matrix = get_option('matrix')
 config_h.set('GOA_MATRIX_ENABLED', enable_matrix)
 
+# Mail with OAuth for open public clients (TunaOS addition)
+config_h.set_quoted('GOA_MAIL_OAUTH_NAME', 'mail_oauth')
+enable_mail_oauth = get_option('mail_oauth')
+config_h.set('GOA_MAIL_OAUTH_ENABLED', enable_mail_oauth)
+
+# iCloud
+config_h.set_quoted('GOA_ICLOUD_NAME', 'icloud')
+enable_icloud = get_option('icloud')
+config_h.set('GOA_ICLOUD_ENABLED', enable_icloud)
+
+# Tuta, through the unofficial SDK's helper (TunaOS addition)
+config_h.set_quoted('GOA_TUTA_NAME', 'tuta')
+enable_tuta = get_option('tuta')
+config_h.set('GOA_TUTA_ENABLED', enable_tuta)
+# Fixed at build time: the helper gets the password.
+tuta_helper = get_option('tuta_helper')
+config_h.set_quoted('GOA_TUTA_HELPER', tuta_helper != '' ? tuta_helper : goa_libexecdir / 'tuta-helper')
+
 # Microsoft Graph API account
 config_h.set_quoted('GOA_MS_GRAPH_NAME', 'ms_graph')
 
@@ -290,6 +309,9 @@ summary({
     'WebDAV': enable_webdav,
     'Microsoft 365': enable_ms_graph,
     'Matrix': enable_matrix,
+    'Mail (OAuth)': enable_mail_oauth,
+    'iCloud': enable_icloud,
+    'Tuta (unofficial)': enable_tuta,
   },
   bool_yn: true,
   section: 'Providers',

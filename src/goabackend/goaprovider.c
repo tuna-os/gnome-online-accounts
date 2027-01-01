@@ -31,6 +31,16 @@
 #include "goamsgraphprovider.h"
 #include "goamatrixprovider.h"
 
+#ifdef GOA_ICLOUD_ENABLED
+#include "goaicloudprovider.h"
+#endif
+#ifdef GOA_TUTA_ENABLED
+#include "goatutaprovider.h"
+#endif
+#ifdef GOA_MAIL_OAUTH_ENABLED
+#include "goamailoauthprovider.h"
+#endif
+
 #ifdef GOA_FEDORA_ENABLED
 #include "goafedoraprovider.h"
 #endif
@@ -1061,7 +1071,10 @@ goa_provider_ensure_credentials_sync (GoaProvider     *self,
         }
     }
 
-  if (disabled)
+  /* A Tuta account's session is checked whether or not its mail is on: it
+   * stays open at Tuta either way.
+   */
+  if (disabled && !g_str_equal (goa_provider_get_provider_type (self), GOA_TUTA_NAME))
     {
       g_set_error_literal (error, GOA_ERROR, GOA_ERROR_NOT_SUPPORTED, _("Account is disabled"));
       goto out;
@@ -1202,6 +1215,15 @@ static struct
 #endif
 #ifdef GOA_MATRIX_ENABLED
   { GOA_MATRIX_NAME, goa_matrix_provider_get_type },
+#endif
+#ifdef GOA_ICLOUD_ENABLED
+  { GOA_ICLOUD_NAME, goa_icloud_provider_get_type },
+#endif
+#ifdef GOA_TUTA_ENABLED
+  { GOA_TUTA_NAME, goa_tuta_provider_get_type },
+#endif
+#ifdef GOA_MAIL_OAUTH_ENABLED
+  { GOA_MAIL_OAUTH_NAME, goa_mail_oauth_provider_get_type },
 #endif
   { NULL, NULL }
 };

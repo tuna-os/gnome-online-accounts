@@ -28,6 +28,7 @@
 
 #include <glib/gi18n-lib.h>
 
+#include "goaaccountpreset.h"
 #include "goamatrixauth.h"
 #include "goaprovider.h"
 #include "goaproviderdialog.h"
@@ -399,6 +400,8 @@ typedef struct
   char *input;            /* what the person typed */
   char *device_id;        /* reused on re-authentication, else NULL */
   char *expected_user;    /* on re-authentication, else NULL */
+  char *login_hint;       /* from a preset, else NULL */
+  char *expected_issuer;  /* from a preset, else NULL */
 
   /* results */
   GoaMatrixServer *server;
@@ -416,6 +419,8 @@ sign_in_free (gpointer data)
   g_free (self->input);
   g_free (self->device_id);
   g_free (self->expected_user);
+  g_free (self->login_hint);
+  g_free (self->expected_issuer);
   goa_matrix_server_free (self->server);
   goa_matrix_tokens_free (self->tokens);
   g_free (self->client_id);
@@ -453,6 +458,9 @@ sign_in_thread (GTask        *task,
   if (data->server == NULL)
     goto fail;
 
+  if (!goa_account_preset_check_issuer (data->expected_issuer, data->server->issuer, &error))
+    goto fail;
+
   /* Register the loopback redirect without a port, as the spec requires,
    * and sign in on the port the listener got (RFC 8252 §7.3).
    */
@@ -472,7 +480,9 @@ sign_in_thread (GTask        *task,
                          goa_matrix_build_authorization_uri (data->server, data->client_id,
                                                              goa_matrix_loopback_get_redirect_uri (loopback),
                                                              data->device, state, challenge,
-                                                             data->expected_user != NULL ? data->expected_user : data->input));
+                                                             data->expected_user != NULL ? data->expected_user
+                                                             : data->login_hint != NULL ? data->login_hint
+                                                             : data->input));
 
   code = goa_matrix_loopback_wait (loopback, state, SIGN_IN_TIMEOUT_SECONDS, cancellable, &error);
   if (code == NULL)
@@ -521,6 +531,7 @@ typedef struct
   GoaObject *object;        /* re-authentication only */
   GCancellable *cancellable;
   GtkWidget *entry;
+  GoaAccountPreset *preset; /* an account group's, else NULL */
 } AccountData;
 
 static void
@@ -530,8 +541,10 @@ account_data_free (gpointer user_data)
 
   g_cancellable_cancel (data->cancellable);
   g_clear_object (&data->cancellable);
+  g_clear_object (&data->dialog);
   g_clear_object (&data->client);
   g_clear_object (&data->object);
+  goa_account_preset_free (data->preset);
   g_free (data);
 }
 
@@ -568,10 +581,17 @@ create_account_details_ui (AccountData *data,
                              goa_account_get_identity (goa_object_peek_account (data->object)));
       gtk_editable_set_editable (GTK_EDITABLE (data->entry), FALSE);
     }
+  else if (data->preset != NULL)
+    {
+      /* The homeserver the person confirmed. "changed" makes the dialog ready. */
+      gtk_editable_set_text (GTK_EDITABLE (data->entry), data->preset->server);
+      gtk_editable_set_editable (GTK_EDITABLE (data->entry), FALSE);
+    }
 }
 
 static GVariant *
-build_details (SignIn *sign_in)
+build_details (SignIn                 *sign_in,
+               const GoaAccountPreset *preset)
 {
   GVariantBuilder details;
 
@@ -586,6 +606,7 @@ build_details (SignIn *sign_in)
   g_variant_builder_add (&details, "{ss}", "ClientId", sign_in->client_id);
   g_variant_builder_add (&details, "{ss}", "DeviceId", sign_in->device);
   g_variant_builder_add (&details, "{ss}", "ChatEnabled", "true");
+  goa_account_preset_add_details (preset, &details);
   return g_variant_builder_end (&details);
 }
 
@@ -623,7 +644,12 @@ add_account_sign_in_cb (GObject      *source,
 
   if (!g_task_propagate_boolean (G_TASK (result), &error))
     {
-      if (goa_provider_dialog_get_state (data->dialog) != GOA_DIALOG_DONE)
+      if (goa_provider_dialog_get_state (data->dialog) == GOA_DIALOG_DONE)
+        return;
+      /* Nothing in a preset's dialog can be changed to try again. */
+      if (data->preset != NULL)
+        goa_provider_task_return_error (task, g_steal_pointer (&error));
+      else
         goa_provider_dialog_report_error (data->dialog, error);
       return;
     }
@@ -633,7 +659,7 @@ add_account_sign_in_cb (GObject      *source,
                                 sign_in->user_id,
                                 sign_in->user_id,
                                 build_credentials (sign_in->tokens),
-                                build_details (sign_in),
+                                build_details (sign_in, data->preset),
                                 data->cancellable,
                                 (GAsyncReadyCallback) add_account_credentials_cb,
                                 g_object_ref (task));
@@ -652,6 +678,11 @@ start_sign_in (GTask               *task,
   sign_in->input = g_strdup (gtk_editable_get_text (GTK_EDITABLE (data->entry)));
   sign_in->device_id = g_strdup (device_id);
   sign_in->expected_user = g_strdup (expected_user);
+  if (data->preset != NULL)
+    {
+      sign_in->login_hint = g_strdup (data->preset->user_id);
+      sign_in->expected_issuer = g_strdup (data->preset->issuer);
+    }
 
   worker = g_task_new (g_task_get_source_object (task), data->cancellable, callback, g_object_ref (task));
   g_task_set_task_data (worker, sign_in, sign_in_free);
@@ -680,11 +711,28 @@ add_account (GoaProvider         *provider,
              gpointer             user_data)
 {
   g_autoptr(GTask) task = NULL;
-  AccountData *data = g_new0 (AccountData, 1);
+  g_autoptr(GoaAccountPreset) preset = goa_account_preset_take (G_OBJECT (provider));
+  AccountData *data;
 
-  data->dialog = goa_provider_dialog_new (provider, client, parent);
+  if (preset != NULL)
+    {
+      /* A value the dialog would refuse would leave it with nothing to do. */
+      g_autofree char *server = NULL;
+      GError *error = NULL;
+
+      server = goa_matrix_server_name_from_input (preset->server, &error);
+      if (server == NULL)
+        {
+          g_task_report_error (provider, callback, user_data, add_account, error);
+          return;
+        }
+    }
+
+  data = g_new0 (AccountData, 1);
+  data->dialog = g_object_ref (goa_provider_dialog_new (provider, client, parent));
   data->client = g_object_ref (client);
   data->cancellable = g_cancellable_new ();
+  data->preset = g_steal_pointer (&preset);
 
   task = g_task_new (provider, cancellable, callback, user_data);
   g_task_set_check_cancellable (task, FALSE);
@@ -792,7 +840,7 @@ refresh_account (GoaProvider         *provider,
   g_autoptr(GTask) task = NULL;
   AccountData *data = g_new0 (AccountData, 1);
 
-  data->dialog = goa_provider_dialog_new (provider, client, parent);
+  data->dialog = g_object_ref (goa_provider_dialog_new (provider, client, parent));
   data->client = g_object_ref (client);
   data->object = g_object_ref (object);
   data->cancellable = g_cancellable_new ();

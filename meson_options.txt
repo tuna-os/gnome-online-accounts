@@ -19,6 +19,10 @@ option('webdav', type: 'boolean', value: true, description: 'Enable WebDAV provi
 
 option('matrix', type: 'boolean', value: true, description: 'Enable Matrix provider (TunaOS)')
 
+option('mail_oauth', type: 'boolean', value: false, description: 'Enable OAuth mail provider (TunaOS)')
+
+option('icloud', type: 'boolean', value: false, description: 'Enable iCloud provider (TunaOS)')
+
 option('ms_graph', type: 'boolean', value: true, description: 'Enable Microsoft 365 provider')
 option('ms_graph_client_id', type: 'string', value: 'b155a604-3c31-4079-93b0-6bb6aa9d5464', description: 'Microsoft 365 client id')
 
@@ -28,3 +32,5 @@ option('introspection', type: 'boolean', value: true, description: 'Enable GObje
 option('man', type: 'boolean', value: true, description: 'enable man pages')
 option('template_file', type: 'string', value: '', description: 'Path to the template file')
 option('vapi', type: 'boolean', value: true, description: 'build Vala binding')
+option('tuta', type: 'boolean', value: false, description: 'Enable the unofficial Tuta provider (TunaOS)')
+option('tuta_helper', type: 'string', value: '', description: 'Path of tuta-helper, by default in libexecdir (TunaOS)')

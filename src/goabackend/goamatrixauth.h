@@ -44,6 +44,8 @@ typedef struct
   char   *access_token;
   char   *refresh_token;         /* nullable */
   gint64  expires_in;            /* seconds, 0 when the server gave none */
+  char   *token_type;            /* nullable */
+  char   *scope;                 /* nullable */
 } GoaMatrixTokens;
 
 void             goa_matrix_tokens_free         (GoaMatrixTokens *tokens);
@@ -122,11 +124,16 @@ typedef struct _GoaMatrixLoopback GoaMatrixLoopback;
 GoaMatrixLoopback *goa_matrix_loopback_new          (GError            **error);
 const char        *goa_matrix_loopback_get_redirect_uri (GoaMatrixLoopback *loopback);
 const char        *goa_matrix_loopback_get_registered_uri (GoaMatrixLoopback *loopback);
+void               goa_matrix_loopback_expect       (GoaMatrixLoopback  *loopback,
+                                                     const char         *state,
+                                                     const char         *issuer);
 char              *goa_matrix_loopback_wait         (GoaMatrixLoopback  *loopback,
                                                      const char         *expected_state,
                                                      guint               timeout_seconds,
                                                      GCancellable       *cancellable,
                                                      GError            **error);
+gboolean           goa_matrix_loopback_get_response_issuer (GoaMatrixLoopback *loopback,
+                                                     char              **out_issuer);
 void               goa_matrix_loopback_free         (GoaMatrixLoopback  *loopback);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GoaMatrixLoopback, goa_matrix_loopback_free)
 

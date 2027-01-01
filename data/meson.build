@@ -1,4 +1,8 @@
 dbus_ifaces = files('dbus-interfaces.xml')
+# TunaOS addition: only a build with the Tuta provider has its interface.
+if enable_tuta
+  dbus_ifaces += files('tuta-dbus-interfaces.xml')
+endif
 
 subdir('icons')
 
@@ -41,6 +45,17 @@ if enable_goabackend
     configuration: handler_conf,
     install: true,
     install_dir: goa_datadir / 'applications'
+  )
+endif
+
+# What a sandboxed app may get credentials for (src/daemon/goacallerfilter.c).
+if enable_goabackend
+  install_data(
+    'sandbox-grants.d/co.hyprlab.Hylki.conf',
+    'sandbox-grants.d/org.gnome.Evolution.conf',
+    'sandbox-grants.d/org.gnome.Geary.conf',
+    'sandbox-grants.d/org.tunaos.lifafa.conf',
+    install_dir: goa_datadir / 'goa-1.0' / 'sandbox-grants.d',
   )
 endif
 

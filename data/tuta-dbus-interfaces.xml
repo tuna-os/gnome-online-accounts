@@ -1,0 +1,35 @@
+<!DOCTYPE node PUBLIC
+"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <!--
+      org.gnome.OnlineAccounts.TunaTuta:
+
+      What apps do with the mail of an account on the unofficial Tuta SDK.
+      TunaOS addition; only in a build with the meson option tuta.
+  -->
+  <interface name="org.gnome.OnlineAccounts.TunaTuta">
+    <!--
+        Call:
+        @op: A mail operation of tuta-helper, for example "sync".
+        @params: The operation's other members, as a JSON object.
+        @result: The helper's result, as a JSON object.
+
+        Runs one operation on the account's session, which the caller never
+        sees. A sandboxed app needs a grant for mail. Fails when the account's
+        mail is switched off.
+
+        Calls on one account run one after another, at most four at a time
+        counting the waiting ones; more are refused. A large sync or send can
+        take over a minute and may have others ahead of it, so call with no
+        D-Bus timeout (G_MAXINT), not the default 25 seconds. A call that
+        failed, or that the caller gave up on, may still have been done: look
+        before sending or importing again. Removing the account ends its calls.
+    -->
+    <method name="Call">
+      <arg name="op" type="s" direction="in"/>
+      <arg name="params" type="s" direction="in"/>
+      <arg name="result" type="s" direction="out"/>
+    </method>
+  </interface>
+</node>

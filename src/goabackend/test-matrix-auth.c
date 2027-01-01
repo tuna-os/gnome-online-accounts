@@ -24,6 +24,100 @@
 
 #include "goamatrixauth.h"
 
+/* ---------------------------------------------------------------------------------------------------- */
+/* Offline resolver stub */
+
+#define MATRIX_TYPE_FAKE_RESOLVER (matrix_fake_resolver_get_type ())
+G_DECLARE_FINAL_TYPE (MatrixFakeResolver, matrix_fake_resolver, MATRIX, FAKE_RESOLVER, GResolver)
+
+struct _MatrixFakeResolver
+{
+  GResolver parent_instance;
+  gint error_code;
+};
+
+G_DEFINE_FINAL_TYPE (MatrixFakeResolver, matrix_fake_resolver, G_TYPE_RESOLVER)
+
+static GList *
+matrix_fake_resolver_lookup_by_name (GResolver     *resolver,
+                                     const char    *hostname,
+                                     GCancellable  *cancellable,
+                                     GError       **error)
+{
+  MatrixFakeResolver *self = MATRIX_FAKE_RESOLVER (resolver);
+
+  g_set_error (error, G_RESOLVER_ERROR, self->error_code,
+               "Error resolving \"%s\": %s", hostname,
+               self->error_code == G_RESOLVER_ERROR_NOT_FOUND
+                 ? "Name or service not known"
+                 : self->error_code == G_RESOLVER_ERROR_TEMPORARY_FAILURE
+                   ? "Temporary failure in name resolution"
+                   : "Resolver internal error");
+  return NULL;
+}
+
+static GList *
+matrix_fake_resolver_lookup_by_name_with_flags (GResolver                 *resolver,
+                                                const char                *hostname,
+                                                GResolverNameLookupFlags   flags,
+                                                GCancellable              *cancellable,
+                                                GError                   **error)
+{
+  return matrix_fake_resolver_lookup_by_name (resolver, hostname, cancellable, error);
+}
+
+static void
+matrix_fake_resolver_lookup_by_name_async (GResolver           *resolver,
+                                           const char          *hostname,
+                                           GCancellable        *cancellable,
+                                           GAsyncReadyCallback  callback,
+                                           gpointer             user_data)
+{
+  g_autoptr(GTask) task = g_task_new (resolver, cancellable, callback, user_data);
+  GError *error = NULL;
+
+  matrix_fake_resolver_lookup_by_name (resolver, hostname, cancellable, &error);
+  g_task_return_error (task, error);
+}
+
+static void
+matrix_fake_resolver_lookup_by_name_with_flags_async (GResolver                *resolver,
+                                                      const char               *hostname,
+                                                      GResolverNameLookupFlags  flags,
+                                                      GCancellable             *cancellable,
+                                                      GAsyncReadyCallback       callback,
+                                                      gpointer                  user_data)
+{
+  matrix_fake_resolver_lookup_by_name_async (resolver, hostname, cancellable, callback, user_data);
+}
+
+static GList *
+matrix_fake_resolver_lookup_by_name_finish (GResolver     *resolver,
+                                            GAsyncResult  *result,
+                                            GError       **error)
+{
+  return g_task_propagate_pointer (G_TASK (result), error);
+}
+
+static void
+matrix_fake_resolver_class_init (MatrixFakeResolverClass *klass)
+{
+  GResolverClass *resolver_class = G_RESOLVER_CLASS (klass);
+
+  resolver_class->lookup_by_name = matrix_fake_resolver_lookup_by_name;
+  resolver_class->lookup_by_name_async = matrix_fake_resolver_lookup_by_name_async;
+  resolver_class->lookup_by_name_finish = matrix_fake_resolver_lookup_by_name_finish;
+  resolver_class->lookup_by_name_with_flags = matrix_fake_resolver_lookup_by_name_with_flags;
+  resolver_class->lookup_by_name_with_flags_async = matrix_fake_resolver_lookup_by_name_with_flags_async;
+  resolver_class->lookup_by_name_with_flags_finish = matrix_fake_resolver_lookup_by_name_finish;
+}
+
+static void
+matrix_fake_resolver_init (MatrixFakeResolver *self)
+{
+  self->error_code = G_RESOLVER_ERROR_NOT_FOUND;
+}
+
 typedef struct
 {
   const char *server;
@@ -306,6 +400,91 @@ test_loopback_times_out_and_cancels (void)
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
 }
 
+static void
+test_discover_resolver_error (void)
+{
+  g_autoptr(GResolver) previous = g_resolver_get_default ();
+  g_autoptr(MatrixFakeResolver) resolver = g_object_new (MATRIX_TYPE_FAKE_RESOLVER, NULL);
+  g_autoptr(SoupSession) session = goa_matrix_session_new ();
+  const char *inputs[] = { "missing.example", "https://missing.example", "@alice:missing.example" };
+  const gint passthrough_codes[] = { G_RESOLVER_ERROR_TEMPORARY_FAILURE, G_RESOLVER_ERROR_INTERNAL };
+
+  g_resolver_set_default (G_RESOLVER (resolver));
+
+  resolver->error_code = G_RESOLVER_ERROR_NOT_FOUND;
+  for (gsize i = 0; i < G_N_ELEMENTS (inputs); i++)
+    {
+      g_autoptr(GError) error = NULL;
+      g_autoptr(GoaMatrixServer) server = goa_matrix_discover (session, inputs[i], NULL, &error);
+
+      g_assert_null (server);
+      g_assert_error (error, G_IO_ERROR, G_IO_ERROR_HOST_NOT_FOUND);
+      g_assert_cmpstr (error->message, ==, "Couldn't find that server");
+    }
+
+  for (gsize c = 0; c < G_N_ELEMENTS (passthrough_codes); c++)
+    {
+      resolver->error_code = passthrough_codes[c];
+      for (gsize i = 0; i < G_N_ELEMENTS (inputs); i++)
+        {
+          g_autoptr(GError) error = NULL;
+          g_autoptr(GoaMatrixServer) server = goa_matrix_discover (session, inputs[i], NULL, &error);
+
+          g_assert_null (server);
+          g_assert_error (error, G_RESOLVER_ERROR, passthrough_codes[c]);
+          g_assert_cmpstr (error->message, !=, "Couldn't find that server");
+        }
+    }
+
+  g_resolver_set_default (previous);
+}
+
+static void
+test_loopback_closes_window_after_sign_in (void)
+{
+  g_autoptr(SoupSession) session = goa_matrix_session_new ();
+
+  {
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GoaMatrixLoopback) loopback = goa_matrix_loopback_new (&error);
+    g_autofree char *uri = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+    g_autoptr(GBytes) body = NULL;
+    g_autofree char *html = NULL;
+
+    g_assert_no_error (error);
+    goa_matrix_loopback_expect (loopback, "expected", NULL);
+    uri = g_strconcat (goa_matrix_loopback_get_redirect_uri (loopback), "?code=c0de&state=expected", NULL);
+    msg = soup_message_new (SOUP_METHOD_GET, uri);
+    body = soup_session_send_and_read (session, msg, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_cmpuint (soup_message_get_status (msg), ==, 200);
+    html = g_strndup (g_bytes_get_data (body, NULL), g_bytes_get_size (body));
+    g_assert_nonnull (strstr (html, "You are signed in"));
+    g_assert_nonnull (strstr (html, "window.close()"));
+  }
+
+  {
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GoaMatrixLoopback) loopback = goa_matrix_loopback_new (&error);
+    g_autofree char *uri = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+    g_autoptr(GBytes) body = NULL;
+    g_autofree char *html = NULL;
+
+    g_assert_no_error (error);
+    goa_matrix_loopback_expect (loopback, "expected", NULL);
+    uri = g_strconcat (goa_matrix_loopback_get_redirect_uri (loopback), "?error=access_denied&state=expected", NULL);
+    msg = soup_message_new (SOUP_METHOD_GET, uri);
+    body = soup_session_send_and_read (session, msg, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_cmpuint (soup_message_get_status (msg), ==, 200);
+    html = g_strndup (g_bytes_get_data (body, NULL), g_bytes_get_size (body));
+    g_assert_nonnull (strstr (html, "Sign-in did not finish"));
+    g_assert_null (strstr (html, "window.close()"));
+  }
+}
+
 /* ---------------------------------------------------------------------------------------------------- */
 /* Live, against a homeserver */
 
@@ -542,6 +721,8 @@ main (int    argc,
   g_test_add_func ("/matrix/whoami/requires-user-id", test_whoami_requires_user_id);
   g_test_add_func ("/matrix/loopback/foreign-state", test_loopback_refuses_a_foreign_state);
   g_test_add_func ("/matrix/loopback/timeout-and-cancel", test_loopback_times_out_and_cancels);
+  g_test_add_func ("/matrix/discover/resolver-error", test_discover_resolver_error);
+  g_test_add_func ("/matrix/loopback/closes-window-after-sign-in", test_loopback_closes_window_after_sign_in);
   g_test_add_func ("/matrix/live/sign-in-refresh-revoke", test_live_sign_in_refresh_revoke);
 
   return g_test_run ();

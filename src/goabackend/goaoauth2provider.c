@@ -26,6 +26,7 @@
 #include <json-glib/json-glib.h>
 
 #include "goaauthflowbutton.h"
+#include "goaaccountpreset.h"
 #include "goaprovider.h"
 #include "goaproviderdialog.h"
 #include "goautils.h"
@@ -1577,6 +1578,8 @@ add_account_authorize_uri_cb (GoaOAuth2Provider *provider,
 
   g_variant_builder_init (&details, G_VARIANT_TYPE ("a{ss}"));
   goa_oauth2_provider_add_account_key_values (self, &details);
+  goa_account_preset_add_details (g_object_get_data (G_OBJECT (data->dialog), "goa-account-preset"),
+                                  &details);
 
   goa_manager_call_add_account (goa_client_get_manager (data->client),
                                 goa_provider_get_provider_type (GOA_PROVIDER (self)),

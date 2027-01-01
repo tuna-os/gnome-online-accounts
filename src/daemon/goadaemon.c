@@ -26,6 +26,7 @@
 #include <rest/rest-proxy.h>
 #include <libsoup/soup.h>
 
+#include "goacallerfilter.h"
 #include "goadaemon.h"
 #include "goa/goa.h"
 #include "goabackend/goabackend.h"
@@ -47,6 +48,7 @@ struct _GoaDaemon
   GNetworkMonitor *network_monitor;
 
   GDBusObjectManagerServer *object_manager;
+  GoaCallerFilter *caller_filter;
 
   GoaManager *manager;
 
@@ -158,6 +160,7 @@ goa_daemon_finalize (GObject *object)
   g_free (self->home_conf_file_path);
   g_object_unref (self->manager);
   g_object_unref (self->object_manager);
+  goa_caller_filter_unref (self->caller_filter);
   g_object_unref (self->connection);
   g_queue_free_full (self->ensure_credentials_queue, g_object_unref);
 
@@ -276,6 +279,9 @@ goa_daemon_init (GoaDaemon *self)
   goa_error_quark ();
 
   goa_provider_ensure_builtins_loaded ();
+
+  /* Which accounts a sandboxed app gets credentials for */
+  self->caller_filter = goa_caller_filter_new ("/proc", ADMIN_GRANTS_DIR, SHIPPED_GRANTS_DIR);
 
   /* Create object manager */
   self->object_manager = g_dbus_object_manager_server_new ("/org/gnome/OnlineAccounts");
@@ -634,6 +640,7 @@ update_account_object (GoaDaemon           *self,
   gboolean ret = FALSE;
   gchar *identity = NULL;
   gchar *presentation_identity;
+  gchar *account_group = NULL;
   gchar *type = NULL;
   gchar *name = NULL;
   GIcon *icon = NULL;
@@ -658,6 +665,7 @@ update_account_object (GoaDaemon           *self,
   presentation_identity = g_key_file_get_string (key_file, group, "PresentationIdentity", NULL);
   is_locked = g_key_file_get_boolean (key_file, group, "IsLocked", NULL);
   is_temporary = g_key_file_get_boolean (key_file, group, "IsTemporary", NULL);
+  account_group = g_key_file_get_string (key_file, group, "Group", NULL);
   if (just_added)
     {
       account = goa_account_skeleton_new ();
@@ -681,6 +689,7 @@ update_account_object (GoaDaemon           *self,
   goa_account_set_presentation_identity (account, presentation_identity);
   goa_account_set_is_locked (account, is_locked);
   goa_account_set_is_temporary (account, is_temporary);
+  goa_account_set_group (account, account_group != NULL ? account_group : "");
 
   error = NULL;
   if (!goa_provider_build_object (provider, object, key_file, group, self->connection, just_added, &error))
@@ -709,6 +718,7 @@ update_account_object (GoaDaemon           *self,
   g_free (type);
   g_free (identity);
   g_free (presentation_identity);
+  g_free (account_group);
   return ret;
 }
 
@@ -802,6 +812,8 @@ process_config_entries (GoaDaemon  *self,
       g_warn_if_fail (key_file_data != NULL);
 
       object = goa_object_skeleton_new (object_path);
+      /* Before the object has any interface, and so before it is exported. */
+      goa_caller_filter_attach (self->caller_filter, G_DBUS_OBJECT_SKELETON (object));
       if (update_account_object (self,
                                  object,
                                  key_file_data->path,
@@ -1402,6 +1414,16 @@ remove_account_cb (GObject *source_object, GAsyncResult *res, gpointer user_data
                  error->message,
                  g_quark_to_string (error->domain),
                  error->code);
+#ifdef GOA_TUTA_ENABLED
+      /* A Tuta session that was not closed would stay open with its
+       * credentials gone: keep the account, so removing it can be retried.
+       */
+      if (g_str_equal (goa_provider_get_provider_type (provider), GOA_TUTA_NAME))
+        {
+          g_dbus_method_invocation_take_error (invocation, error);
+          goto out;
+        }
+#endif
       g_error_free (error);
     }
 
